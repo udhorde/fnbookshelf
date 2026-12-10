@@ -9,7 +9,8 @@
 #   bash build-signed.sh                 # 默认读 ./developer.crt
 #   bash build-signed.sh path/to/dev.crt # 指定证书
 #
-# 产物：fnbookshelf_<ver>_x86.fpk（已签名，可直接在开发者中心提交审核）
+# 产物：fnbookshelf_<ver>_x86.signed.fpk（已签名，可直接在开发者中心提交审核）
+# 注意与 build.sh 的未签名包 fnbookshelf_<ver>_x86.fpk 分开命名，两者互不覆盖。
 #
 # 说明：fnpack 需要「应用源码目录」布局（app/ 里含 server www ui node，外层放
 # manifest / cmd / config / wizard / ICON），由它自己打 app.tgz 并签名。这里先把
@@ -76,10 +77,13 @@ cp -r "$ROOT/cmd" "$ROOT/config" "$ROOT/wizard" "$ROOT/ui" "$STAGE/"
 chmod +x "$STAGE"/cmd/* 2>/dev/null || true
 
 echo "[4/4] fnpack 签名打包（证书：$CERT）"
-( cd "$ROOT" && "$FN_PACK" build --key "$KEY" --cert "$CERT" -d "$STAGE" )
+# fnpack 是 Go 程序，不认 Git Bash 的 /d/... 路径（会被当成 D:\d\... 而报「找不到路径」），
+# 传参前一律转成 Windows 路径（cygpath -w）。
+winpath() { cygpath -w "$1" 2>/dev/null || printf '%s' "$1"; }
+( cd "$ROOT" && "$FN_PACK" build --key "$(winpath "$KEY")" --cert "$(winpath "$CERT")" -d "$(winpath "$STAGE")" )
 # fnpack 默认把 fnbookshelf.fpk 输出到当前工作目录
 OUT_SRC="$ROOT/fnbookshelf.fpk"
-OUT="$ROOT/fnbookshelf_${VERSION}_x86.fpk"
+OUT="$ROOT/fnbookshelf_${VERSION}_x86.signed.fpk"
 if [ -f "$OUT_SRC" ]; then mv -f "$OUT_SRC" "$OUT"; fi
 rm -rf "$BUILD" 2>/dev/null || true
 

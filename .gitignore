@@ -25,6 +25,11 @@ android/keystore/
 *.jks
 *.keystore
 *.p12
+# 飞牛开发者证书签名材料（私钥绝不进仓库；csr/crt 也按本地材料处理）
+developer.key
+developer.csr
+developer.crt
+*.key
 
 # ---------- 运行数据 / 密钥 / 日志 ----------
 fnbookshelf/data/

@@ -14,6 +14,7 @@ const { ConvertManager } = require('./lib/slideconvert');
 const logger = require('./lib/logger');
 const scheduler = require('./lib/scheduler');
 const buildApi = require('./routes/api');
+const { deployBundledApps } = require('./lib/bundledapps');
 
 // ---- 环境 ----
 const PORT = parseInt(process.env.PORT) || 8096;
@@ -44,11 +45,25 @@ const scanner = new Scanner(store);
 
 // ---- 日志 / 崩溃取证 ----
 const log = logger.init(DATA_DIR);
-log.version = '1.9.10';
+log.version = '1.9.11';
 log.setContext('启动');
 log.detectAbnormalExit();   // 上次是被 OOM / SIGKILL / 断电杀掉的？写进崩溃记录
 log.install(store);         // uncaughtException / unhandledRejection / 事件循环阻塞监控
 log.info('server', `进程启动 PID=${process.pid}，端口 ${PORT}，Node ${process.version}`);
+
+// 1.9.11：把随包内置的客户端 APK（server/bundled-apps/）部署到数据目录 app/，
+// 让「下载 APP」和 APP 自更新装完即可用，无需管理员再手动上传。管理员上传的更高版本优先。
+try {
+  const r = deployBundledApps({
+    store, log,
+    appDir: path.join(store.dataDir, 'app'),
+    bundledDir: path.join(__dirname, 'bundled-apps'),
+  });
+  if (r.deployed.length) log.info('app', `内置客户端安装包已就绪：${r.deployed.map(d => d.kind + ' v' + d.ver).join('，')}`);
+  if (r.skipped.length) log.info('app', `内置客户端安装包跳过：${r.skipped.map(s => s.kind + '(' + s.reason + ')').join('，')}`);
+} catch (e) {
+  try { log.warn('app', '部署内置客户端安装包失败：' + e.message); } catch (_) {}
+}
 
 // 后台刮削队列：与扫描解耦，只在空闲时逐本补全
 const scraper = new ScrapeWorker({ store, scanner, log });

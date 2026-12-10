@@ -6,7 +6,7 @@ BUILD="$ROOT/build"
 STAGE="$BUILD/fpk"
 TARGET="$BUILD/target"
 NODE_TAR="$ROOT/appsrc/node-runtime/node.tar.gz"
-VERSION="1.9.10"
+VERSION="1.9.11"
 
 echo "[1/5] 清理构建目录"
 rm -rf "$BUILD"
@@ -47,6 +47,24 @@ echo "[3/5] 复制应用文件"
 cp -r "$ROOT/appsrc/server" "$TARGET/server"
 cp -r "$ROOT/appsrc/www" "$TARGET/www"
 rm -rf "$TARGET/server/data" "$TARGET/server/testdata"
+
+# 1.9.11：把两个安卓客户端 APK 内置进包（server/bundled-apps/）。
+# 服务端首次启动时 bundledapps.js 会把它们部署到数据目录 app/ 并登记到 settings.app，
+# 于是「下载 APP」与 APP 自更新装完即可用。文件命名为 <kind>-<ver>.apk，便于版本识别。
+ANDROID_OUT="$ROOT/../android/out"
+mkdir -p "$TARGET/server/bundled-apps"
+_APK_MISSING=""
+for _kind in phone tv; do
+  _src="$(ls -1 "$ANDROID_OUT"/fnbookshelf-android-${_kind}-*.apk 2>/dev/null | sort -V | tail -1)"
+  if [ -z "$_src" ] || [ ! -f "$_src" ]; then _APK_MISSING="$_APK_MISSING $_kind"; continue; fi
+  _ver="$(basename "$_src" | sed -E 's/.*-([0-9]+\.[0-9]+(\.[0-9]+)?)\.apk$/\1/')"
+  cp "$_src" "$TARGET/server/bundled-apps/${_kind}-${_ver}.apk"
+  echo "  内置 ${_kind} APK: $(basename "$_src") → bundled-apps/${_kind}-${_ver}.apk"
+done
+if [ -n "$_APK_MISSING" ]; then
+  echo "警告：未找到以下类型的 APK，将不内置：$_APK_MISSING（可在后台手动上传）" >&2
+fi
+
 # 1.9.9：桌面入口必须落在「应用目标目录」下（$APP_ROOT/target/ui → /vol1/@appcenter/<app>/ui），
 # fnOS 只认这一份。安装包根目录的 ui/ 只当打包源，安装阶段会被系统处理掉、也不会被复制进 target，
 # 这就是 1.9.6~1.9.8「装完一直没有图标」的原因。所以把 ui/ 也塞进 app.tgz。

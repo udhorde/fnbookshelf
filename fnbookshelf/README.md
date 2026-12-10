@@ -1,8 +1,19 @@
 # 飞牛书屋 (fnbookshelf)
 
-自托管电子书阅读应用 · 飞牛 fnOS .fpk 安装包 · 当前版本 **1.9.10**
+自托管电子书阅读应用 · 飞牛 fnOS .fpk 安装包 · 当前版本 **1.9.11**
 
 > 想先看长什么样、有哪些特色功能？根目录 [`README.md`](../README.md) 有界面截图与四条设计底线；本篇偏**改动明细与运维排错**。
+
+## 1.9.11 改动：安卓客户端安装包内置进 fpk
+
+以前手机平板版和 TV 版两个 APK 要管理员在后台「APP 安装包」里手动上传，**装完应用等于还没有客户端**，新用户第一眼就是「去哪下 App」。现在两个 APK 直接打进 fpk：
+
+- 应用**首次启动**会把内置的 `phone-*.apk` / `tv-*.apk` 部署到数据目录 `app/`，并登记到设置里，「页面左下角下载 APP」和「APP 自检更新」装完即可用；
+- APK 版本直接从包内 `AndroidManifest.xml` 的二进制 XML 解析（`versionName` / `versionCode`），不依赖 `aapt2`；
+- **管理员后续上传更高版本时，内置的旧包不会把它覆盖回去**（按 `versionCode` 比较，内置包版本低就跳过）；
+- 内置包在 `server/bundled-apps/`，命名 `<kind>-<版本>.apk`，构建时由 `build.sh` 从 `android/out/` 自动取最新的一份。
+
+> 附带：新增 `build-signed.sh`，用飞牛开发者证书（`developer.key` + 平台签发的 `developer.crt`）签名打包，产物可直接在飞牛开发者中心提交审核。
 
 ## 1.9.10 改动：新增刮削源「SaltyLeo 的书架」
 

@@ -269,7 +269,7 @@ module.exports = function buildApi(ctx) {
       const m = a[k];
       const file = m && m.file ? path.join(appApkDir, m.file) : '';
       out[k] = m && file && fs.existsSync(file)
-        ? { kind: k, label: APK_KINDS[k], version: m.ver || '', code: Number(m.code) || 0, size: m.size || 0, at: m.at || 0, md5: m.md5 || '' }
+        ? { kind: k, label: APK_KINDS[k], version: m.ver || '', code: Number(m.code) || 0, size: m.size || 0, at: m.at || 0, md5: m.md5 || '', bundled: !!m.bundled }
         : null;
     }
     return out;

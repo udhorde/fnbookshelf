@@ -8,7 +8,7 @@
 - **客户端**：Android 手机版 / TV 版（aapt2 + javac + d8，不依赖 Gradle）
 - **系统要求**：fnOS 0.9.0 及以上，x86_64
 
-当前版本 **1.9.11** ｜ [下载安装包](https://github.com/udhorde/fnbookshelf/releases) ｜ [飞牛论坛说明帖](https://club.fnnas.com/forum.php?mod=viewthread&tid=77113)
+当前版本 **1.9.12** ｜ [下载安装包](https://github.com/udhorde/fnbookshelf/releases) ｜ [飞牛论坛说明帖](https://club.fnnas.com/forum.php?mod=viewthread&tid=77113)
 
 ## 界面
 
@@ -119,7 +119,7 @@
 
 ## 安装步骤
 
-1. 登录飞牛 fnOS → 应用中心 → 本地安装 → 上传 `fnbookshelf_1.9.11_x86.fpk`
+1. 登录飞牛 fnOS → 应用中心 → 本地安装 → 上传 `fnbookshelf_1.9.12_x86.fpk`
 2. 安装向导中设置：**访问端口**（默认 8096）、**管理员邮箱**
 3. 安装完成后从飞牛桌面点击「飞牛书屋」图标（**在新页面打开**），或浏览器访问 `https://NAS_IP:8096`
 4. 首次访问自签名证书浏览器会提示风险，选择「继续访问」即可（也可在后台粘贴正式证书替换）
@@ -262,6 +262,7 @@ PORT=8096 DATA_DIR=/path/to/data ADMIN_EMAIL=you@example.com   node fnbookshelf/
 
 | 版本 | 主要改动 |
 |---|---|
+| 1.9.12 | AI 适配推理模型并放宽可配置超时（修复后台「连接失败/思考超时」与书内「我不知道我是智障」）；新增账号密码登录 + 管理员新建用户 / 重置密码（初始化密码首登提醒修改，可跳过）；应用中心介绍分段排版；阅读记录超 10 条折叠「更多」；筛选面板、批量操作栏改为跟随按钮的悬浮浮层 |
 | 1.9.11 | 手机平板版与 TV 版安装包直接内置进 fpk，装完即可在左下角下载 APP（也可 APP 自检更新），无需管理员再手动上传 |
 | 1.9.10 | 新增刮削源「SaltyLeo 的书架」（含 ISBN 直查）；只有 ISBN 没有书名时也能刮 |
 | 1.9.9 | **桌面图标终于会出现了**：入口改到应用目标目录 `target/ui`（安装包根目录那份会被系统丢弃） |

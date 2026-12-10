@@ -62,6 +62,31 @@ class Auth {
     return typeof email === 'string' && email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
   }
 
+  // ---------- 账号密码（1.9.12） ----------
+  // 管理员可为用户设置「用户名 + 初始化密码」，用户也能用账号密码登录。
+  // 存储格式：scrypt$<salt hex>$<hash hex>，不使用明文；校验用定长比较。
+  hashPassword(password) {
+    const salt = crypto.randomBytes(16);
+    const hash = crypto.scryptSync(String(password), salt, 64);
+    return 'scrypt$' + salt.toString('hex') + '$' + hash.toString('hex');
+  }
+
+  verifyPassword(password, stored) {
+    try {
+      const parts = String(stored || '').split('$');
+      if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+      const salt = Buffer.from(parts[1], 'hex');
+      const expect = Buffer.from(parts[2], 'hex');
+      const hash = crypto.scryptSync(String(password), salt, expect.length);
+      return hash.length === expect.length && crypto.timingSafeEqual(hash, expect);
+    } catch (_) { return false; }
+  }
+
+  /** 用户名合法性：3–32 位，字母数字下划线点横线；不区分大小写存储为小写 */
+  isUsernameValid(name) {
+    return typeof name === 'string' && /^[A-Za-z0-9._-]{3,32}$/.test(name);
+  }
+
   /** 令牌有效期（毫秒），可由管理员在设置里调整 */
   get ttlMs() {
     const h = Number(((this.store.data.settings.security || {}).tokenTtlHours) || DEFAULT_TTL_HOURS);

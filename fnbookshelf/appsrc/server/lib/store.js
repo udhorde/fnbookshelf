@@ -85,7 +85,7 @@ class Store {
         // AI：仅用于书库内检索推荐、阅读上下文答疑、翻译
         ai: {
           enabled: false, baseUrl: 'https://api.openai.com/v1', apiKey: '', model: 'gpt-4o-mini',
-          dailyLimit: 40, maxTokens: 600, temperature: 0.3,
+          dailyLimit: 40, maxTokens: 600, temperature: 0.3, timeoutMs: 60000,
           recommend: true, ask: true, translate: true, strict: true
         },
         // 数据目录（空=应用自身 var/data，避免占用系统盘）
@@ -588,6 +588,13 @@ class Store {
   findUserByEmail(email) {
     const e = String(email || '').trim().toLowerCase();
     return this.data.users.find(u => u.email === e) || null;
+  }
+
+  /** 1.9.12：按用户名（账号密码登录用，大小写不敏感）查找 */
+  findUserByUsername(name) {
+    const n = String(name || '').trim().toLowerCase();
+    if (!n) return null;
+    return this.data.users.find(u => u.username && String(u.username).toLowerCase() === n) || null;
   }
 
   upsertUser(email, role) {

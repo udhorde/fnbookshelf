@@ -67,7 +67,14 @@ button { font-family: inherit; cursor: pointer; }
 .auth-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; background: linear-gradient(135deg, #eff6ff, #f5f3ff); }
 .auth-card { background: #fff; border-radius: 18px; box-shadow: 0 8px 30px rgba(0,0,0,.08); padding: 40px 36px; width: 380px; }
 .auth-card h2 { text-align: center; margin-bottom: 6px; }
-.auth-card .sub { text-align: center; color: var(--muted); font-size: 13px; margin-bottom: 24px; }
+.auth-card .sub { text-align: center; color: var(--muted); font-size: 13px; margin-bottom: 18px; }
+/* 1.9.12：登录方式切换（邮箱验证码 / 账号密码） */
+.auth-tabs { display: flex; gap: 6px; background: #f1f5f9; padding: 4px; border-radius: 10px; margin-bottom: 18px; }
+.auth-tab {
+  flex: 1; padding: 9px 10px; border: 0; border-radius: 8px; background: transparent;
+  color: var(--muted); font-size: 14px; font-weight: 600; transition: background .15s, color .15s;
+}
+.auth-tab.active { background: #fff; color: var(--primary-dark); box-shadow: 0 1px 4px rgba(15,23,42,.12); }
 .field { margin-bottom: 14px; }
 .field > label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 5px; }
 .field input, .field select, .field textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; font-size: 14px; outline: none; font-family: inherit; }
@@ -541,15 +548,23 @@ button { font-family: inherit; cursor: pointer; }
 .grid.sel-mode .book-card.sel .cover { outline-color: var(--primary); }
 .grid.sel-mode .book-card { cursor: pointer; }
 .sel-bar {
-  position: fixed; left: 0; right: 0; bottom: 0; z-index: 90; display: none;
-  align-items: center; gap: 8px; flex-wrap: wrap;
-  padding: 10px 18px; background: rgba(255, 255, 255, .97);
-  border-top: 1px solid var(--border); box-shadow: 0 -6px 20px rgba(15, 23, 42, .08);
+  /* 1.9.12：从「贴页面底部的横条」改为「跟随批量按钮的浮动竖列」，紧贴按钮下方显示 */
+  position: fixed; z-index: 95; display: none;
+  flex-direction: column; align-items: stretch; gap: 6px;
+  min-width: 168px; max-width: 232px;
+  padding: 12px 12px 12px; background: rgba(255, 255, 255, .98);
+  border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: 0 18px 40px -18px rgba(15, 23, 42, .45);
   backdrop-filter: blur(6px);
 }
 .sel-bar.show { display: flex; }
+.sel-bar .sel-count { padding-bottom: 2px; }
+/* 竖列里按钮各占一行、左对齐；分隔线把「选择类」和「动作类」分开 */
+.sel-bar .btn { width: 100%; justify-content: flex-start; text-align: left; }
+.sel-bar .sel-sep { height: 1px; background: var(--border); margin: 2px 0; }
 .sel-count { font-size: 13px; font-weight: 600; color: var(--primary-dark); }
-body.has-selbar .main { padding-bottom: 90px; }
+/* 浮动竖列不再占据页面底部，回到底部内边距的常规值 */
+body.has-selbar .main { padding-bottom: 60px; }
 
 /* 每页数量下拉 */
 .pager-size { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
@@ -591,7 +606,7 @@ body.has-selbar .main { padding-bottom: 90px; }
 }
 .toast.out { opacity: 0; transform: translateY(6px); }
 @media (max-width: 760px) {
-  .sel-bar { padding: 8px 10px; gap: 6px; }
+  .sel-bar { min-width: 156px; max-width: 66vw; padding: 10px; gap: 5px; }
   .sel-bar .btn { padding: 7px 11px; font-size: 13px; }
   .ver-batch { align-items: flex-start; }
 }
@@ -668,12 +683,13 @@ body.has-selbar .main { padding-bottom: 90px; }
 .chip.sm { padding: 3px 10px; font-size: 12px; }
 .chip-n { margin-left: 5px; opacity: .55; font-size: 11px; }
 
-/* 1.9.2 筛选面板：点「筛选」才展开，往下滚动自动收起 */
+/* 1.9.12 筛选面板：跟随「筛选」按钮的浮层（fixed，位置由 JS 依按钮位置计算） */
 .filter-panel {
-  flex: 1 1 100%; order: 10; margin-top: 2px;
+  position: fixed; z-index: 96;
+  min-width: 300px; max-width: 92vw; max-height: 60vh; overflow: auto;
   background: #fff; border: 1px solid var(--border); border-radius: 12px;
-  box-shadow: 0 12px 28px -18px rgba(15, 23, 42, .45);
-  padding: 8px 12px 10px; max-height: 46vh; overflow: auto;
+  box-shadow: 0 20px 44px -18px rgba(15, 23, 42, .5);
+  padding: 8px 12px 10px;
 }
 .fp-top { display: flex; align-items: center; gap: 8px; padding: 2px 0 6px; }
 .fp-title { font-weight: 700; font-size: 14px; }

@@ -318,6 +318,17 @@ async function authView() {
   const wrap = el('div', { class: 'auth-wrap' });
   const card = el('div', { class: 'auth-card' });
   const msg = el('div');
+
+  const finishLogin = async (r, source) => {
+    state.token = r.token; state.user = r.user;
+    localStorage.setItem('fb_token', r.token);
+    await refreshSite();
+    location.hash = '#/shelf';
+    await render();
+    if (r.mustChangePassword) showMustChangePassword();
+  };
+
+  // ===== 邮箱验证码表单 =====
   const email = el('input', { type: 'email', placeholder: 'you@example.com', autocomplete: 'email' });
   const code = el('input', { type: 'text', placeholder: '6 位验证码或离线解锁码', maxlength: '12', inputmode: 'text' });
   const sendBtn = el('button', { class: 'btn ghost', type: 'button' }, '获取验证码');
@@ -345,25 +356,67 @@ async function authView() {
     try {
       const r = await api('/auth/verify', { method: 'POST', body: JSON.stringify({ email: email.value.trim(), code: code.value.trim() }) });
       if (r.pending) { show(msg, r.message || '注册成功，等待管理员审核', 'ok'); return; }
-      state.token = r.token; state.user = r.user;
-      localStorage.setItem('fb_token', r.token);
-      await refreshSite();
-      location.hash = '#/shelf';
-      await render();
+      await finishLogin(r, 'code');
     } catch (e) { show(msg, e.message, 'err'); }
   };
   loginBtn.addEventListener('click', submit);
-  card.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
 
-  card.append(
-    el('h2', {}, siteName),
-    el('p', { class: 'sub' }, '邮箱验证码登录 · 无需密码'),
-    msg,
+  const codeForm = el('div', {},
     el('div', { class: 'field' }, el('label', {}, '邮箱地址'), email),
     el('div', { class: 'field' }, el('label', {}, '验证码'),
       el('div', { class: 'code-row' }, code, sendBtn)),
-    el('div', { style: 'margin:6px 0 14px' }, loginBtn)
+    el('div', { style: 'margin:6px 0 14px' }, loginBtn));
+
+  // ===== 账号密码表单（1.9.12）=====
+  const uName = el('input', { type: 'text', placeholder: '用户名', autocomplete: 'username' });
+  const uPass = el('input', { type: 'password', placeholder: '密码', autocomplete: 'current-password' });
+  const pwdBtn = el('button', { class: 'btn full' }, '登录');
+  const submitPwd = async () => {
+    msg.innerHTML = '';
+    if (!uName.value.trim() || !uPass.value) return show(msg, '请输入用户名和密码', 'err');
+    pwdBtn.disabled = true;
+    try {
+      const r = await api('/auth/login', { method: 'POST', body: JSON.stringify({ username: uName.value.trim(), password: uPass.value }) });
+      if (r.pending) { show(msg, r.message || '账号待审核', 'ok'); pwdBtn.disabled = false; return; }
+      await finishLogin(r, 'password');
+    } catch (e) { show(msg, e.message, 'err'); pwdBtn.disabled = false; }
+  };
+  pwdBtn.addEventListener('click', submitPwd);
+  const pwdForm = el('div', { style: 'display:none' },
+    el('div', { class: 'field' }, el('label', {}, '用户名'), uName),
+    el('div', { class: 'field' }, el('label', {}, '密码'), uPass),
+    el('div', { style: 'margin:6px 0 14px' }, pwdBtn));
+
+  // ===== 方式切换（初始化未完成时不显示，只有验证码一种）=====
+  const setupRequired = !!(setup && setup.setupRequired);
+  const tabCode = el('button', { class: 'auth-tab active' }, '邮箱验证码');
+  const tabPwd = el('button', { class: 'auth-tab' }, '账号密码');
+  const tabRow = el('div', { class: 'auth-tabs' }, tabCode, tabPwd);
+  const subTitle = el('p', { class: 'sub' }, '邮箱验证码登录 · 无需密码');
+  const setMode = m => {
+    const pwd = m === 'password';
+    tabCode.classList.toggle('active', !pwd);
+    tabPwd.classList.toggle('active', pwd);
+    codeForm.style.display = pwd ? 'none' : '';
+    pwdForm.style.display = pwd ? '' : 'none';
+    subTitle.textContent = pwd ? '使用管理员分配的账号密码登录' : '邮箱验证码登录 · 无需密码';
+    msg.innerHTML = '';
+    (pwd ? uName : email).focus && setTimeout(() => (pwd ? uName : email).focus(), 30);
+  };
+  tabCode.addEventListener('click', () => setMode('code'));
+  tabPwd.addEventListener('click', () => setMode('password'));
+
+  card.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { if (pwdForm.style.display === 'none') submit(); else submitPwd(); }
+  });
+
+  card.append(
+    el('h2', {}, siteName),
+    subTitle,
+    msg
   );
+  if (!setupRequired) card.append(tabRow);
+  card.append(codeForm, pwdForm);
 
   if (setup && setup.setupRequired) {
     const setupBox = el('div', { class: 'setup-box' });
@@ -420,6 +473,39 @@ async function authView() {
   return wrap;
 }
 function show(container, text, type) { container.innerHTML = `<div class="msg ${type}">${esc(text)}</div>`; }
+
+/**
+ * 1.9.12：用「初始化密码」首次登录后，弹窗提醒修改密码一次；用户可选择改或跳过（本次不再提醒）。
+ * 关闭后把本地的 mustChangePassword 视为已处理，避免反复弹。
+ */
+function showMustChangePassword() {
+  if (document.querySelector('.modal-mask.__pwdmodal')) return;
+  const oldIn = el('input', { type: 'password', placeholder: '当前初始化密码' });
+  const newIn = el('input', { type: 'password', placeholder: '新密码（至少 6 位）' });
+  const newIn2 = el('input', { type: 'password', placeholder: '再次输入新密码' });
+  const hint = el('p', { class: 'muted-sm', style: 'margin-top:4px' }, '为了账号安全，建议立即修改初始化密码。也可以跳过，之后在设置里再改。');
+  const m = modalBox('🔐 请修改初始化密码', [
+    el('p', { class: 'muted-sm', style: 'margin-bottom:12px' }, '你正在使用管理员设置的初始化密码登录。'),
+    el('div', { class: 'field' }, el('label', {}, '当前密码'), oldIn),
+    el('div', { class: 'field' }, el('label', {}, '新密码'), newIn),
+    el('div', { class: 'field' }, el('label', {}, '确认新密码'), newIn2),
+    hint
+  ], [
+    ['跳过，暂不修改', 'ghost', () => { if (state.user) state.user.mustChangePassword = false; m.close(); notify('已跳过，可随时在设置里修改密码'); }],
+    ['确认修改', '', async e => {
+      if (newIn.value.length < 6) return hint.textContent = '新密码至少 6 位';
+      if (newIn.value !== newIn2.value) return hint.textContent = '两次输入的新密码不一致';
+      e.target.disabled = true;
+      try {
+        await api('/auth/change-password', { method: 'POST', body: JSON.stringify({ oldPassword: oldIn.value, newPassword: newIn.value }) });
+        if (state.user) state.user.mustChangePassword = false;
+        m.close();
+        notify('密码已更新');
+      } catch (err) { hint.textContent = err.message; e.target.disabled = false; }
+    }]
+  ]);
+  m.mask.classList.add('__pwdmodal');
+}
 
 // ===== 外壳 =====
 function shell(active) {
@@ -755,11 +841,34 @@ async function renderLibrary(app, route, opts = {}) {
         } }, '确定')));
   }
 
+  // 1.9.12：面板改为「跟随筛选按钮」的浮层——按钮吸顶在哪，面板就贴在哪。
+  // 旧版把面板当文档流里的普通块，页面已经滚到下方时点「筛选」，面板要么出现在视口外，
+  // 要么刚展开就触发 scroll 自动收起，用户感觉「点了没反应」。改成 fixed 定位后跟着按钮走。
+  function positionFilterPanel() {
+    if (!filterPanel.isConnected || filterPanel.style.display === 'none') return;
+    const r = filterBtn.getBoundingClientRect();
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const pw = filterPanel.offsetWidth || 340;
+    const ph = filterPanel.offsetHeight || 320;
+    let left = r.right - pw;                       // 右边缘和按钮对齐
+    if (left < 8) left = 8;
+    if (left + pw > vw - 8) left = Math.max(8, vw - 8 - pw);
+    let top = r.bottom + 6;                         // 优先出现在按钮下方
+    if (top + ph > vh - 8) {                         // 下方放不下就翻到上方
+      const up = r.top - ph - 6;
+      top = up >= 8 ? up : Math.max(8, vh - 8 - ph);
+    }
+    filterPanel.style.left = left + 'px';
+    filterPanel.style.top = top + 'px';
+  }
+
   function openPanel() {
     filterPanel.style.display = '';
     filterBtn.classList.add('on');
+    const afterRender = () => requestAnimationFrame(positionFilterPanel);
     if (!facetLoaded) {
       filterPanel.innerHTML = '<div class="muted-sm" style="padding:10px">加载筛选项…</div>';
+      afterRender();
       const qs = new URLSearchParams();
       const kw = (p0.get('q') || '').trim();
       if (kw) qs.set('q', kw);
@@ -770,6 +879,7 @@ async function renderLibrary(app, route, opts = {}) {
         filterFacets.authors = f.authors || [];
         facetLoaded = true;
         renderPanel();
+        afterRender();
       }).catch(err => {
         filterPanel.innerHTML = '';
         filterPanel.append(
@@ -784,35 +894,28 @@ async function renderLibrary(app, route, opts = {}) {
               pend.format.clear(); pend.publisher.clear(); pend.author.clear();
               buildHash({ format: '', publisher: [], author: [] }); render();
             } }, '清空筛选')));
+        afterRender();
       });
-    } else renderPanel();
+    } else { renderPanel(); afterRender(); }
   }
   function closePanel() {
     filterPanel.style.display = 'none';
     filterBtn.classList.toggle('on', !!(formatNow || pubsNow.length || authsNow.length));
   }
-  filterBtn.addEventListener('click', () => {
+  filterBtn.addEventListener('click', e => {
+    e.stopPropagation();
     if (filterPanel.style.display !== 'none') closePanel(); else openPanel();
   });
-  // 往下翻找书的时候把面板收起来，别占着屏幕。
-  // 1.9.2：书少的时候页面滚不动（没有滚动条），滚轮事件照样会触发但 scrollY 不变——
-  // 这种「用户想看下面的书」的意图也要收起面板，否则面板一直压着书卡。
-  let lastY = window.scrollY || 0;
-  const onScroll = () => {
-    const y = window.scrollY || 0;
-    if (filterPanel.style.display !== 'none' && Math.abs(y - lastY) > 24) closePanel();
-    lastY = y;
-  };
-  window.addEventListener('scroll', onScroll, { passive: true });
-  window.addEventListener('wheel', e => {
+  // 跟随按钮：滚动 / 缩放时重算位置（不再「一滚就收起」，否则滚到下方点按钮像是没反应）
+  const onFilterReposition = () => { if (filterPanel.isConnected) positionFilterPanel(); };
+  window.addEventListener('scroll', onFilterReposition, { passive: true });
+  window.addEventListener('resize', onFilterReposition);
+  // 点面板外收起（点面板内部不收起）
+  document.addEventListener('click', e => {
     if (filterPanel.style.display === 'none') return;
-    if (e.deltaY > 20) closePanel();          // 只认「往下翻」，往上滚不打扰
-  }, { passive: true });
-  window.addEventListener('touchmove', e => {
-    if (filterPanel.style.display === 'none') return;
-    if (filterPanel.contains(e.target)) return;   // 手指在面板里滚（选项多）不收起
+    if (filterPanel.contains(e.target) || filterBtn.contains(e.target)) return;
     closePanel();
-  }, { passive: true });
+  });
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && filterPanel.style.display !== 'none') closePanel();
   });
@@ -856,6 +959,23 @@ async function renderLibrary(app, route, opts = {}) {
     selBtn.textContent = selMode ? '✓ 退出批量' : '☑ 批量';
     applySelMarks(); updateSelBar();
   }
+  function positionSelBar() {
+    if (!selBar.classList.contains('show') || !selBar.isConnected) return;
+    const r = selBtn.getBoundingClientRect();
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const bw = selBar.offsetWidth || 180;
+    const bh = selBar.offsetHeight || 220;
+    let left = r.left;                                  // 与批量按钮左对齐
+    if (left + bw > vw - 8) left = Math.max(8, vw - 8 - bw);
+    if (left < 8) left = 8;
+    let top = r.bottom + 8;                             // 贴在按钮下方
+    if (top + bh > vh - 8) {                            // 下方放不下就贴到上方的可用空间
+      const up = r.top - bh - 8;
+      top = up >= 8 ? up : Math.max(8, vh - 8 - bh);
+    }
+    selBar.style.left = left + 'px';
+    selBar.style.top = top + 'px';
+  }
   function updateSelBar() {
     selBar.innerHTML = '';
     selBar.classList.toggle('show', selMode);
@@ -863,20 +983,27 @@ async function renderLibrary(app, route, opts = {}) {
     if (!selMode) return;
     const none = selected.size === 0;
     const one = selected.size < 2;
-    // 注意：Node.append(null) 会塞进一段文本 "null"，条件按钮要先过滤掉
+    // 1.9.12：竖列布局——先「选择类」（计数/全选/清空），一条分隔线，再「动作类」。
+    // Node.append(null) 会塞进文本 "null"，条件按钮要用 filter 先过滤掉。
     selBar.append(...[
       el('span', { class: 'sel-count' }, `已选 ${selected.size} 本`),
       el('button', { class: 'btn sm ghost', onclick: () => { grid.querySelectorAll('.book-card').forEach(c => selected.add(c.dataset.id)); applySelMarks(); updateSelBar(); } }, '全选本页'),
-      el('button', { class: 'btn sm ghost', onclick: () => { selected.clear(); applySelMarks(); updateSelBar(); } }, '清空'),
-      el('span', { style: 'flex:1' }),
+      el('button', { class: 'btn sm ghost', onclick: () => { selected.clear(); applySelMarks(); updateSelBar(); } }, '清空选择'),
+      el('div', { class: 'sel-sep' }),
       // 选好之后的动作：合并 / 加入专题 / 新建专题（专题内额外有「移出」）
       el('button', { class: 'btn sm', disabled: one ? 'true' : null, title: one ? '至少选两本才能合并' : '把选中的书合并为同一部作品的不同版本', onclick: () => mergeSelected([...selected]) }, '⇄ 合并'),
       el('button', { class: 'btn sm ghost', disabled: none ? 'true' : null, onclick: () => addToCollectionFlow([...selected]) }, '＋ 加入专题'),
       el('button', { class: 'btn sm ghost', disabled: none ? 'true' : null, onclick: () => createCollectionFlow([...selected]) }, '新建专题'),
       collection ? el('button', { class: 'btn sm ghost danger-text', disabled: none ? 'true' : null, onclick: () => removeFromCollectionFlow(collection, [...selected]) }, '移出本专题') : null,
+      el('div', { class: 'sel-sep' }),
       el('button', { class: 'btn sm ghost', onclick: () => setSelMode(false) }, '完成')
     ].filter(x => x != null));
+    requestAnimationFrame(positionSelBar);
   }
+  // 批量浮动栏跟随按钮：滚动 / 缩放时重算位置
+  const onSelBarReposition = () => positionSelBar();
+  window.addEventListener('scroll', onSelBarReposition, { passive: true });
+  window.addEventListener('resize', onSelBarReposition);
   async function mergeSelected(ids) {
     if (ids.length < 2) return;
     try {
@@ -1536,15 +1663,37 @@ async function renderMe(app) {
   }
 
   const hist = el('div', { class: 'panel' }, el('h3', {}, '阅读记录'));
-  if (!(s.history || []).length) hist.append(el('p', { class: 'muted-sm' }, '还没有阅读记录，去书库挑一本开始吧。'));
-  for (const h of s.history || []) {
-    const pct = h.progress && h.progress.pct ? Math.round(h.progress.pct) : 0;
-    hist.append(el('div', { class: 'hist-row', onclick: () => { location.hash = '#/book/' + h.bookId; } },
-      el('div', { class: 'hist-info' },
-        el('div', { class: 'hist-title' }, h.title),
-        el('div', { class: 'hist-sub' }, `${h.author || '未知作者'} · ${String(h.ext).toUpperCase()} · 进度 ${pct}%`),
-        el('div', { class: 'hist-bar' }, el('i', { style: `width:${pct}%` }))),
-      el('div', { class: 'hist-time' }, new Date(h.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))));
+  const histList = s.history || [];
+  if (!histList.length) {
+    hist.append(el('p', { class: 'muted-sm' }, '还没有阅读记录，去书库挑一本开始吧。'));
+  } else {
+    const HIST_PAGE = 10;   // 1.9.12：默认只展示 10 条，超出的点「更多」再展开，避免页面过长
+    const listBox = el('div', { class: 'hist-list' });
+    const mkRow = h => {
+      const pct = h.progress && h.progress.pct ? Math.round(h.progress.pct) : 0;
+      return el('div', { class: 'hist-row', onclick: () => { location.hash = '#/book/' + h.bookId; } },
+        el('div', { class: 'hist-info' },
+          el('div', { class: 'hist-title' }, h.title),
+          el('div', { class: 'hist-sub' }, `${h.author || '未知作者'} · ${String(h.ext).toUpperCase()} · 进度 ${pct}%`),
+          el('div', { class: 'hist-bar' }, el('i', { style: `width:${pct}%` }))),
+        el('div', { class: 'hist-time' }, new Date(h.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })));
+    };
+    histList.slice(0, HIST_PAGE).forEach(h => listBox.append(mkRow(h)));
+    hist.append(listBox);
+    if (histList.length > HIST_PAGE) {
+      let shown = HIST_PAGE;
+      const moreBtn = el('button', { class: 'btn ghost sm hist-more' },
+        `更多（还有 ${histList.length - HIST_PAGE} 条）`);
+      moreBtn.addEventListener('click', e => {
+        e.stopPropagation();
+        histList.slice(shown, shown + HIST_PAGE).forEach(h => listBox.append(mkRow(h)));
+        shown += HIST_PAGE;
+        const left = histList.length - shown;
+        if (left > 0) moreBtn.textContent = `更多（还有 ${left} 条）`;
+        else moreBtn.remove();
+      });
+      hist.append(moreBtn);
+    }
   }
   holder.append(hist);
 }
@@ -2985,19 +3134,62 @@ async function renderAdmin(app) {
     const users = (await api('/users')).users;
     const p = panels.users;
     p.innerHTML = '';
+
+    // 1.9.12：新建用户（用户名 + 初始化密码）
+    const newPanel = el('div', { class: 'panel' });
+    newPanel.append(el('h3', {}, '＋ 新建用户（账号密码登录）'),
+      el('p', { class: 'muted-sm', style: 'margin-bottom:12px' },
+        '为家人 / 朋友创建账号：填写用户名和初始化密码后，对方即可在登录页用「账号密码」方式登录；用初始化密码首次登录会弹窗提醒修改密码（可跳过）。'));
+    const nUser = el('input', { type: 'text', placeholder: '用户名（3–32 位字母/数字/下划线）' });
+    const nPass = el('input', { type: 'password', placeholder: '初始化密码（至少 6 位）' });
+    const nEmail = el('input', { type: 'text', placeholder: '邮箱（可选，用于接收验证码登录）' });
+    const nRole = el('select', {}, el('option', { value: 'user' }, '普通用户'), el('option', { value: 'admin' }, '管理员'));
+    const nMsg = el('div');
+    const createBtn = el('button', { class: 'btn' }, '创建用户');
+    createBtn.addEventListener('click', async () => {
+      nMsg.innerHTML = '';
+      if (!nUser.value.trim() || nPass.value.length < 6) return show(nMsg, '请填写用户名，且初始化密码至少 6 位', 'err');
+      createBtn.disabled = true;
+      try {
+        await api('/users', { method: 'POST', body: JSON.stringify({ username: nUser.value.trim(), password: nPass.value, email: nEmail.value.trim(), role: nRole.value }) });
+        notify('已创建用户 ' + nUser.value.trim());
+        loadUsers();
+      } catch (e) { show(nMsg, e.message, 'err'); createBtn.disabled = false; }
+    });
+    newPanel.append(
+      el('div', { class: 'three-col' },
+        el('div', { class: 'field' }, el('label', {}, '用户名'), nUser),
+        el('div', { class: 'field' }, el('label', {}, '初始化密码'), nPass),
+        el('div', { class: 'field' }, el('label', {}, '角色'), nRole)),
+      el('div', { class: 'field' }, el('label', {}, '邮箱（可选）'), nEmail),
+      nMsg,
+      el('div', { style: 'margin-top:6px' }, createBtn));
+    p.append(newPanel);
+
     const panel = el('div', { class: 'panel' });
     panel.append(el('h3', {}, `用户管理（共 ${users.length} 人）`));
     const tbl = el('table', { class: 'table' });
-    tbl.append(el('tr', {}, ...['邮箱', '角色', '状态', '注册时间', '操作'].map(h => el('th', {}, h))));
+    tbl.append(el('tr', {}, ...['账号', '邮箱', '角色', '状态', '注册时间', '操作'].map(h => el('th', {}, h))));
     for (const u of users) {
       const roleSel = el('select', {}, el('option', { value: 'user' }, '普通用户'), el('option', { value: 'admin' }, '管理员'));
       roleSel.value = u.role;
       roleSel.addEventListener('change', async () => { try { await api(`/users/${u.id}`, { method: 'PUT', body: JSON.stringify({ role: roleSel.value }) }); loadUsers(); } catch (e) { alert(e.message); } });
-      const actBtns = el('div', { style: 'display:flex;gap:6px' });
+      const actBtns = el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap' });
       if (u.status !== 'active') actBtns.append(el('button', { class: 'btn sm', onclick: async () => { await api(`/users/${u.id}`, { method: 'PUT', body: JSON.stringify({ status: 'active' }) }); loadUsers(); } }, u.status === 'pending' ? '✓ 通过' : '启用'));
       else if (u.id !== state.user.id) actBtns.append(el('button', { class: 'btn sm ghost', onclick: async () => { await api(`/users/${u.id}`, { method: 'PUT', body: JSON.stringify({ status: 'disabled' }) }); loadUsers(); } }, '禁用'));
-      if (u.id !== state.user.id) actBtns.append(el('button', { class: 'btn sm danger', onclick: async () => { if (confirm(`删除用户 ${u.email}？`)) { await api(`/users/${u.id}`, { method: 'DELETE' }); loadUsers(); } } }, '删除'));
-      tbl.append(el('tr', {}, el('td', {}, u.email), el('td', {}, roleSel),
+      // 重置初始化密码（仅对已设置用户名/密码的账号有意义；对纯邮箱账号也可设密码）
+      actBtns.append(el('button', { class: 'btn sm ghost', onclick: async () => {
+        const np = prompt(`为 ${u.username || u.email} 设置新的初始化密码（至少 6 位）：`);
+        if (np == null) return;
+        if (np.length < 6) return alert('密码至少 6 位');
+        try { await api(`/users/${u.id}/reset-password`, { method: 'POST', body: JSON.stringify({ password: np }) }); notify('已重置密码，对方下次登录需修改'); }
+        catch (e) { alert(e.message); }
+      } }, '重置密码'));
+      if (u.id !== state.user.id) actBtns.append(el('button', { class: 'btn sm danger', onclick: async () => { if (confirm(`删除用户 ${u.username || u.email}？`)) { await api(`/users/${u.id}`, { method: 'DELETE' }); loadUsers(); } } }, '删除'));
+      tbl.append(el('tr', {},
+        el('td', {}, u.username || '—'),
+        el('td', {}, u.email || '—'),
+        el('td', {}, roleSel),
         el('td', {}, u.status === 'active' ? '✅ 正常' : u.status === 'pending' ? '⏳ 待审核' : '⛔ 已禁用'),
         el('td', {}, fmtDate(u.createdAt)), el('td', {}, actBtns)));
     }
@@ -3150,8 +3342,9 @@ async function renderAdmin(app) {
     const apiKey = el('input', { type: 'password', placeholder: '留空表示不修改' }); apiKey.value = a.apiKey || '';
     const model = el('input', { placeholder: 'gpt-4o-mini' }); model.value = a.model || '';
     const limit = el('input', { type: 'number', min: '0', max: '2000', value: String(a.dailyLimit || 40) });
-    const maxTokens = el('input', { type: 'number', min: '100', max: '1200', value: String(a.maxTokens || 600) });
+    const maxTokens = el('input', { type: 'number', min: '100', max: '4000', value: String(a.maxTokens || 600) });
     const temp = el('input', { type: 'number', step: '0.05', min: '0', max: '1.2', value: String(a.temperature == null ? 0.3 : a.temperature) });
+    const timeoutSec = el('input', { type: 'number', min: '5', max: '180', value: String(Math.round((a.timeoutMs || 60000) / 1000)) });
     const fRecommend = el('input', { type: 'checkbox' }); fRecommend.checked = a.recommend !== false;
     const fAsk = el('input', { type: 'checkbox' }); fAsk.checked = a.ask !== false;
     const fTranslate = el('input', { type: 'checkbox' }); fTranslate.checked = a.translate !== false;
@@ -3167,6 +3360,9 @@ async function renderAdmin(app) {
         el('div', { class: 'field' }, el('label', {}, '每人每日次数'), limit),
         el('div', { class: 'field' }, el('label', {}, '单次最大输出 token'), maxTokens),
         el('div', { class: 'field' }, el('label', {}, '温度'), temp)),
+      el('div', { class: 'field' }, el('label', {}, '单次超时（秒）'),
+        timeoutSec,
+        el('p', { class: 'muted-sm', style: 'margin:6px 0 0' }, '推理类模型（返回 reasoning_content、先思考再作答）单次常需 7~15 秒，建议 60 秒以上。')),
       el('div', { class: 'field' }, el('label', {}, '开放能力'),
         el('div', { class: 'check-grid' },
           el('label', { class: 'check-line' }, fRecommend, '书库内智能找书'),
@@ -3180,6 +3376,7 @@ async function renderAdmin(app) {
             ai: {
               enabled: enabled.checked, baseUrl: baseUrl.value, apiKey: apiKey.value, model: model.value,
               dailyLimit: limit.value, maxTokens: maxTokens.value, temperature: temp.value,
+              timeoutMs: Math.round((Number(timeoutSec.value) || 60) * 1000),
               recommend: fRecommend.checked, ask: fAsk.checked, translate: fTranslate.checked, strict: fStrict.checked
             }
           });

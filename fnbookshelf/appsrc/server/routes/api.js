@@ -221,12 +221,51 @@ module.exports = function buildApi(ctx) {
     res.json({ ok: true });
   });
 
-  // 退出所有设备：自增会话版本号，全部已签发令牌立即失效
-  r.post('/auth/logout-all', auth.requireAuth, (req, res) => {
-    const ver = auth.revokeAllFor(req.user);
-    store.logAudit(req, 'auth.logout-all', req.user.email, { ver });
-    res.json({ ok: true, tokenVer: ver });
-  });
+  // 1.9.12：账号密码登录（供管理员新建的用户使用）
+  r.post('/auth/login', wrap(async (req, res) => {
+    const b = req.body || {};
+    const name = typeof b.username === 'string' ? b.username.trim() : '';
+    const pass = typeof b.password === 'string' ? b.password : '';
+    if (!name || !pass) return res.status(400).json({ error: '请输入用户名和密码' });
+    const ip = clientIp(req);
+    const g = rl.hit('pwdlogin:ip:' + ip, 30, 15 * 60 * 1000);
+    if (!g.ok) return tooMany(res, g.retryAfter, '尝试过于频繁，请稍后再试');
+    const user = store.findUserByUsername(name);
+    // 统一失败文案，避免用户名枚举
+    if (!user || !user.passHash || !auth.verifyPassword(pass, user.passHash)) {
+      return res.status(401).json({ error: '用户名或密码错误' });
+    }
+    if (user.status === 'disabled') return res.status(403).json({ error: '账号已被禁用，请联系管理员' });
+    if (user.status === 'pending') return res.json({ ok: true, pending: true, message: '账号待管理员审核通过后即可登录。' });
+    user.lastLoginAt = Date.now();
+    store.save();
+    res.json({
+      ok: true,
+      token: auth.signToken(user),
+      user: publicUser(user),
+      mustChangePassword: !!user.mustChangePassword,
+      ttlHours: Math.round(auth.ttlMs / 3600000)
+    });
+  }));
+
+  // 登录后修改自己的密码（用户名 / email 两种登录方式都可用）
+  r.post('/auth/change-password', auth.requireAuth, wrap(async (req, res) => {
+    const b = req.body || {};
+    const oldPass = typeof b.oldPassword === 'string' ? b.oldPassword : '';
+    const newPass = typeof b.newPassword === 'string' ? b.newPassword : '';
+    const u = req.user;
+    // 已有密码的用户必须验证旧密码；初始化密码状态下也需验证一次（防止被他人重置）
+    if (u.passHash) {
+      if (!auth.verifyPassword(oldPass, u.passHash)) return res.status(400).json({ error: '当前密码不正确' });
+    }
+    if (String(newPass).length < 6) return res.status(400).json({ error: '新密码至少 6 位' });
+    u.passHash = auth.hashPassword(newPass);
+    u.mustChangePassword = false;
+    u.passwordChangedAt = Date.now();
+    store.save();
+    store.logAudit(req, 'user.change-password', u.email || u.username || u.id);
+    res.json({ ok: true });
+  }));
 
   r.get('/me', auth.requireAuth, (req, res) => res.json({
     user: publicUser(req.user),
@@ -234,7 +273,12 @@ module.exports = function buildApi(ctx) {
     tokenTtlHours: Math.round(auth.ttlMs / 3600000)
   }));
 
-  function publicUser(u) { return { id: u.id, email: u.email, role: u.role, status: u.status, createdAt: u.createdAt }; }
+  function publicUser(u) {
+    return {
+      id: u.id, email: u.email || '', username: u.username || '', role: u.role, status: u.status,
+      createdAt: u.createdAt, mustChangePassword: !!u.mustChangePassword, hasPassword: !!u.passHash
+    };
+  }
 
   // ============ 公共配置 ============
   // 未登录只给渲染登录页必需的两个字段；其余（抓取源、AI/TTS 开关、HTTPS 模式、阅读偏好）
@@ -2066,7 +2110,7 @@ module.exports = function buildApi(ctx) {
       history: (Array.isArray(req.body.history) ? req.body.history.slice(-4) : [])
         .map(h => ({ role: h.role, content: String(h.content || '').slice(0, AI_LIMITS.historyItem) }))
     });
-    // 5 秒超时中断不扣配额
+    // 超时中断不扣配额（1.9.12：超时上限放宽到 60s，见 lib/ai.js）
     const used = out.timeout ? Math.max(0, quota.limit - quota.left) : store.aiConsume(req.user.id);
     res.json(Object.assign({}, out, { quota: { used, limit: quota.limit, left: Math.max(0, quota.limit - used) } }));
   }));
@@ -2233,8 +2277,9 @@ module.exports = function buildApi(ctx) {
       for (const k of ['baseUrl', 'model']) if (a[k] !== undefined) s.ai[k] = String(a[k]).trim();
       if (a.apiKey && a.apiKey !== '******') s.ai.apiKey = String(a.apiKey);
       if (a.dailyLimit !== undefined) s.ai.dailyLimit = Math.max(0, Math.min(2000, Number(a.dailyLimit) || 0));
-      if (a.maxTokens !== undefined) s.ai.maxTokens = Math.max(100, Math.min(1200, Number(a.maxTokens) || 600));
+      if (a.maxTokens !== undefined) s.ai.maxTokens = Math.max(100, Math.min(4000, Number(a.maxTokens) || 600));
       if (a.temperature !== undefined) s.ai.temperature = Math.max(0, Math.min(1.2, Number(a.temperature) || 0.3));
+      if (a.timeoutMs !== undefined) s.ai.timeoutMs = Math.max(5000, Math.min(180000, Number(a.timeoutMs) || 60000));
       for (const k of ['recommend', 'ask', 'translate', 'strict']) if (a[k] !== undefined) s.ai[k] = !!a[k];
     }
     if (b.reader && typeof b.reader === 'object') {
@@ -2315,11 +2360,14 @@ module.exports = function buildApi(ctx) {
   // AI 连通性测试
   r.post('/settings/ai-test', ...admin, wrap(async (req, res) => {
     const c = store.data.settings.ai;
+    // 1.9.12：推理模型会先输出 reasoning_content 再给正文，max_tokens 太小会把额度耗在思考上，
+    // 这里给足 120 token，并对空正文给出明确提示而不是「连接失败」。
     const out = await ai.chat(c, [
       { role: 'system', content: '你是测试助手，只回复：连接成功' },
       { role: 'user', content: 'ping' }
-    ], { maxTokens: 20 });
-    res.json({ ok: true, reply: out.content.slice(0, 200), model: out.model, usage: out.usage, quotaToday: store.aiTodayTotal() });
+    ], { maxTokens: 120 });
+    const reply = (out.content || '').trim() || '（模型未返回正文，可能是推理模型把内容放在了思考字段）';
+    res.json({ ok: true, reply: reply.slice(0, 200), model: out.model, usage: out.usage, quotaToday: store.aiTodayTotal() });
   }));
 
   // 数据目录迁移（把数据从系统盘搬到 NAS 上的应用目录，可跨盘）
@@ -2484,6 +2532,45 @@ module.exports = function buildApi(ctx) {
 
   // 用户
   r.get('/users', ...admin, (req, res) => res.json({ users: store.users.map(publicUser) }));
+
+  // 1.9.12：管理员新建用户（用户名 + 初始化密码）。用户首次用初始化密码登录会被提示修改密码。
+  r.post('/users', ...admin, wrap(async (req, res) => {
+    const b = req.body || {};
+    const username = typeof b.username === 'string' ? b.username.trim() : '';
+    const password = typeof b.password === 'string' ? b.password : '';
+    const email = typeof b.email === 'string' ? b.email.trim().toLowerCase() : '';
+    const role = b.role === 'admin' ? 'admin' : 'user';
+    if (!auth.isUsernameValid(username)) return res.status(400).json({ error: '用户名需为 3–32 位字母、数字、下划线、点或横线' });
+    if (String(password).length < 6) return res.status(400).json({ error: '初始化密码至少 6 位' });
+    if (email && !auth.isEmailValid(email)) return res.status(400).json({ error: '邮箱格式不正确' });
+    if (store.findUserByUsername(username)) return res.status(400).json({ error: '该用户名已被占用' });
+    if (email && store.findUserByEmail(email)) return res.status(400).json({ error: '该邮箱已被占用' });
+    const user = {
+      id: require('crypto').randomUUID(),
+      email, username: username.toLowerCase(),
+      role, status: 'active', createdAt: Date.now(), tokenVer: 0,
+      passHash: auth.hashPassword(password), mustChangePassword: true
+    };
+    store.data.users.push(user);
+    store.save();
+    store.logAudit(req, 'user.create', username, { role, viaPassword: true });
+    res.json({ ok: true, user: publicUser(user) });
+  }));
+
+  // 1.9.12：管理员为用户重置初始化密码（重置后该用户下次登录会被提示修改）
+  r.post('/users/:id/reset-password', ...admin, wrap(async (req, res) => {
+    const u = store.users.find(x => x.id === req.params.id);
+    if (!u) return res.status(404).json({ error: '用户不存在' });
+    const password = typeof (req.body || {}).password === 'string' ? req.body.password : '';
+    if (String(password).length < 6) return res.status(400).json({ error: '初始化密码至少 6 位' });
+    u.passHash = auth.hashPassword(password);
+    u.mustChangePassword = true;
+    u.tokenVer = Number(u.tokenVer || 0) + 1;   // 让旧的登录态失效
+    store.save();
+    store.logAudit(req, 'user.reset-password', u.username || u.email || u.id);
+    res.json({ ok: true, user: publicUser(u) });
+  }));
+
   r.get('/stats/users', ...admin, (req, res) => {
     const list = store.users.map(u => {
       const s = store.getStats(u.id);

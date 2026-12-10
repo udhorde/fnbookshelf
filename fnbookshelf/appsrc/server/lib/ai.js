@@ -3,9 +3,11 @@
 'use strict';
 const https = require('https');
 
-// 用户要求：AI 思考超过 5 秒即中断，并统一回复固定文案
-const AI_TIMEOUT_MS = 5000;
-const TIMEOUT_REPLY = '我不知道，我是智障';
+// 超时时间（1.9.12 调整）：现在很多模型是「推理模型」（返回 reasoning_content，
+// 先思考再作答），实测一次回答常需 7~15 秒；旧版写死 5 秒会导致「连接失败 / 思考超时」，
+// 书内返回固定的超时文案。这里放宽到 60 秒，并允许管理员在设置里用 timeoutMs 覆盖。
+const AI_TIMEOUT_MS = 60000;
+const TIMEOUT_REPLY = 'AI 思考超时了，请稍后再试一次。';
 
 function timeoutError() {
   const e = new Error('AI 思考超时');
@@ -58,6 +60,18 @@ function textLenOf(content) {
   return String(content || '').length;
 }
 
+/** 读取一条 assistant 消息的可见正文；推理模型可能只填了 reasoning_content */
+function pickContent(msg) {
+  if (!msg) return '';
+  let c = msg.content;
+  if (Array.isArray(c)) c = c.map(p => (p && p.type === 'text' ? p.text : '')).join('');
+  c = String(c || '').trim();
+  // 1.9.12：个别推理模型把「思考过程」放在 reasoning_content，content 为空；
+  // 兜底取 reasoning_content，保证不出现「空回答」。
+  if (!c && msg.reasoning_content) c = String(msg.reasoning_content || '').trim();
+  return c;
+}
+
 /** 调用 OpenAI 兼容的 chat/completions */
 async function chat(cfg, messages, opts) {
   opts = opts || {};
@@ -67,19 +81,21 @@ async function chat(cfg, messages, opts) {
   if (total > PROMPT_LIMIT) throw new Error('提示词过长：AI 功能仅可使用当前页片段，禁止上传整本书内容');
   const base = String(cfg.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
   if (!cfg.apiKey) throw new Error('管理员尚未配置 AI 接口的 API Key');
+  // 单次超时：优先用管理员配置的 timeoutMs，缺省 AI_TIMEOUT_MS（60s）
+  const timeoutMs = Math.max(5000, Math.min(180000, Number(cfg.timeoutMs) || AI_TIMEOUT_MS));
   const body = {
     model: cfg.model || 'gpt-4o-mini',
     messages,
     temperature: cfg.temperature == null ? 0.3 : Number(cfg.temperature),
-    max_tokens: Math.min(1200, opts.maxTokens || cfg.maxTokens || 600),
+    max_tokens: Math.min(4000, opts.maxTokens || cfg.maxTokens || 600),
     stream: false
   };
   const data = await withDeadline(
-    postJson(`${base}/chat/completions`, { 'Authorization': 'Bearer ' + cfg.apiKey }, body, AI_TIMEOUT_MS),
-    AI_TIMEOUT_MS
+    postJson(`${base}/chat/completions`, { 'Authorization': 'Bearer ' + cfg.apiKey }, body, timeoutMs),
+    timeoutMs
   );
   const choice = data && data.choices && data.choices[0];
-  const content = (choice && choice.message && choice.message.content || '').trim();
+  const content = pickContent(choice && choice.message);
   return { content, usage: data.usage || null, model: data.model || body.model };
 }
 

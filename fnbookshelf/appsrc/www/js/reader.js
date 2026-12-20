@@ -1,6 +1,7 @@
-/* 飞牛书屋阅读器 1.2.0
-   支持 EPUB / PDF / MOBI / TXT / CBZ / PPTX(逐页转图片 PDF)
-   设置面板参照主流阅读器：字号、字体和间距、背景色板 + 底纹
+/* 飞牛书屋阅读器 1.9.13
+   界面与交互参照 nas-reader（.reader-refined 设计体系）重做；
+   保留本项目自身能力：EPUB / PDF / MOBI / TXT / CBZ / PPTX(浏览器内直接渲染)、
+   书内 AI 阅读助手、TTS 朗读、书签高亮笔记。不包含任何 OCR 入口。
 */
 'use strict';
 
@@ -32,9 +33,38 @@
     { id: 'sans', name: '黑体 / 无衬线', css: '"PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif' },
     { id: 'kai', name: '楷体', css: '"Kaiti SC", KaiTi, STKaiti, serif' }
   ];
+  // 参照 nas-reader：浅色 / 暖纸 / 夜间 / 跟随阅读背景 四套书页背景
+  const THEME_MODES = [
+    { id: 'light', name: '浅色', preset: 'paper' },
+    { id: 'warm', name: '暖纸', preset: 'cream' },
+    { id: 'dark', name: '夜间', preset: 'ink' },
+    { id: 'system', name: '系统', preset: '' }
+  ];
+  // 排版预设（数值与 nas-reader ReaderTypography 一致）
+  const TYPE_PRESETS = [
+    { id: 'novel', name: '小说', cfg: { font: 'serif', fontSize: 21, lineHeight: 1.9, margin: 24, letterSpacing: 0.02, paraSpace: 0.8, fontWeight: 400 } },
+    { id: 'biz', name: '经管', cfg: { font: 'serif', fontSize: 20, lineHeight: 1.75, margin: 28, letterSpacing: 0.012, paraSpace: 1, fontWeight: 400 } },
+    { id: 'tech', name: '技术', cfg: { font: 'sans', fontSize: 18, lineHeight: 1.6, margin: 20, letterSpacing: 0, paraSpace: 0.8, fontWeight: 400 } },
+    { id: 'big', name: '大字', cfg: { font: 'sans', fontSize: 26, lineHeight: 1.85, margin: 18, letterSpacing: 0.03, paraSpace: 1, fontWeight: 500 } }
+  ];
+  const TEXT_WIDTHS = [
+    { id: 'auto', name: '自适应（默认）', px: 800 },
+    { id: '640', name: '紧凑 · 640px', px: 640 },
+    { id: '800', name: '舒适 · 800px', px: 800 },
+    { id: '1040', name: '宽屏 · 1040px', px: 1040 },
+    { id: 'fill', name: '铺满阅读区', px: 0 }
+  ];
+  const PAPER_EFFECTS = [
+    { id: 'flat', name: '无阴影' },
+    { id: 'soft', name: '轻纸张' },
+    { id: 'book', name: '仿真书籍' }
+  ];
   const DEFAULT_CFG = {
-    fontSize: 19, lineHeight: 1.9, theme: 'paper', texture: 'none',
-    font: 'serif', paraSpace: 0.6, rate: 1, ttsEngine: 'browser', ttsVoice: ''
+    fontSize: 19, lineHeight: 1.9, theme: 'paper', themeMode: 'light', texture: 'none',
+    font: 'serif', paraSpace: 0.6, margin: 36, letterSpacing: 0.012, fontWeight: 400,
+    textWidth: 'auto', paperEffect: 'soft', chapterInfo: 'screens',
+    tapToTurn: true, swipeToTurn: true, keepAwake: false,
+    rate: 1, ttsEngine: 'browser', ttsVoice: ''
   };
 
   function loadCfg() {
@@ -42,11 +72,24 @@
     try { cfg = Object.assign(cfg, JSON.parse(localStorage.getItem('fb_reader2') || '{}')); } catch (_) {}
     const site = (state.site && state.site.reader) || {};
     for (const k of Object.keys(site)) if (cfg[k] === DEFAULT_CFG[k] && site[k] !== undefined) cfg[k] = site[k];
+    // 旧版没有 themeMode：按当时的背景色推断浅色 / 暖纸 / 夜间
+    if (!cfg.themeMode) {
+      if (['ink', 'coal', 'navy', 'coffee'].includes(cfg.theme)) cfg.themeMode = 'dark';
+      else if (cfg.theme === 'cream' || cfg.theme === 'sand') cfg.themeMode = 'warm';
+      else cfg.themeMode = 'light';
+    }
     return cfg;
   }
   function saveCfg(cfg) { try { localStorage.setItem('fb_reader2', JSON.stringify(cfg)); } catch (_) {} }
   const presetOf = id => BG_PRESETS.find(b => b.id === id) || BG_PRESETS[0];
   const isDarkBg = id => ['ink', 'coal', 'navy', 'coffee'].includes(id);
+  const darkQuery = (() => { try { return window.matchMedia('(prefers-color-scheme: dark)'); } catch (_) { return null; } })();
+  function resolveThemeMode(cfg) {
+    let m = cfg.themeMode || 'light';
+    if (m === 'system') m = (darkQuery && darkQuery.matches) ? 'dark' : 'light';
+    return m;
+  }
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
   // ---------------- 工具 ----------------
   const h = (tag, attrs, ...kids) => {
@@ -63,7 +106,6 @@
     return n;
   };
   const sleep = ms => new Promise(r => setTimeout(r, ms));
-  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
   // ---------------- 主入口 ----------------
   // 当前打开的阅读器实例的关闭句柄（路由跳转时需要强制关闭遮罩）
@@ -96,11 +138,22 @@
     const cfg = loadCfg();
     document.body.style.overflow = 'hidden';
 
-    const root = h('div', { class: 'reader', 'data-theme': cfg.theme, 'data-texture': cfg.texture });
-    const bar = h('div', { class: 'rd-bar' });
-    const body = h('div', { class: 'rd-body' });
-    const titleEl = h('div', { class: 'rd-title', title: data.title }, data.title);
-    const posEl = h('span', { class: 'rd-pos' }, '');
+    const root = h('div', { class: 'reader reader-refined reader-desk', 'data-theme': cfg.theme, 'data-texture': cfg.texture });
+    const header = h('header', { class: 'reader-header' });
+    const body = h('div', { class: 'reader-body' });
+    const footer = h('footer', { class: 'reader-footer' });
+    const titleEl = h('div', { class: 'reader-title', title: data.title }, data.title);
+    const posEl = h('span', { class: 'reader-pos' }, '');
+    const subEl = h('span', { class: 'reader-sub' }, '');
+    const fmtEl = h('span', { class: 'reader-format' }, '');
+    const footerLoc = h('span', { class: 'reader-location-label' }, '正文');
+    const footerPct = h('span', { class: 'reader-percent' }, '0%');
+    const footerRange = h('input', { class: 'reader-progress-range', type: 'range', min: '0', max: '100', step: '0.1', value: '0', 'aria-label': '快速跳转阅读进度' });
+    const pageInput = h('input', { class: 'reader-page-input', type: 'text', inputmode: 'numeric', autocomplete: 'off', spellcheck: 'false', value: '1', 'aria-label': '跳转页码' });
+    const pageTotal = h('span', { class: 'reader-page-total' }, ' / 1');
+    const prevPageBtn = h('button', { class: 'icon-button', title: '上一页', 'aria-label': '上一页' }, '‹');
+    const nextPageBtn = h('button', { class: 'icon-button', title: '下一页', 'aria-label': '下一页' }, '›');
+    const syncEl = h('span', { class: 'sync-state' }, '阅读位置自动保存');
 
     let closed = false;
     let anns = [];
@@ -113,6 +166,9 @@
     let txtView = null, txtParas = [], txtBase = 0, txtTotal = 0, txtGotoLine = null;
     // 1.9.3：页面级 __fnbBack 的备份，必须与 close() 同作用域（open() 里赋值、close() 里还原）
     let prevFnbBack = null;
+    let activeFormat = String(data.type || '');
+    let wakeLock = null;
+    let searchHits = [], searchIdx = -1, searchQuery = '';
 
     const prev = data.progress || {};
     pdfPage = prev.page || 1;
@@ -122,15 +178,35 @@
 
     // ---------------- 主题 ----------------
     function applyTheme() {
-      const p = presetOf(cfg.theme);
+      const mode = resolveThemeMode(cfg);
+      // 背景模式决定书页底色：夜间 → 墨黑，暖纸 → 米黄，浅色 → 当前色板（暗色系自动回落纸白）
+      const effTheme = mode === 'dark' ? 'ink' : mode === 'warm' ? 'cream' : (isDarkBg(cfg.theme) || cfg.theme === 'cream' || cfg.theme === 'sand' ? 'paper' : cfg.theme);
+      const p = presetOf(effTheme);
       root.dataset.theme = cfg.theme;
+      root.dataset.effTheme = effTheme;
+      root.dataset.themeMode = mode;
       root.dataset.texture = cfg.texture || 'none';
+      root.classList.remove('theme-light', 'theme-warm', 'theme-dark');
+      root.classList.add('theme-' + (['light', 'warm', 'dark'].includes(mode) ? mode : 'light'));
+      root.classList.toggle('theme-dark', mode === 'dark');
+      root.classList.toggle('theme-warm', mode === 'warm');
+      root.dataset.paper = cfg.paperEffect || 'soft';
       root.style.setProperty('--rd-bg', p.bg);
       root.style.setProperty('--rd-fg', p.fg);
+      root.style.setProperty('--paper', p.bg);
+      root.style.setProperty('--paper-ink', p.fg);
       root.style.setProperty('--rd-fs', cfg.fontSize + 'px');
       root.style.setProperty('--rd-lh', String(cfg.lineHeight));
       root.style.setProperty('--rd-font', (FONTS.find(f => f.id === cfg.font) || FONTS[0]).css);
       root.style.setProperty('--rd-para', cfg.paraSpace + 'em');
+      root.style.setProperty('--reading-font', (FONTS.find(f => f.id === cfg.font) || FONTS[0]).css);
+      root.style.setProperty('--reading-size', cfg.fontSize + 'px');
+      root.style.setProperty('--reading-line', String(cfg.lineHeight));
+      root.style.setProperty('--reading-margin', (cfg.margin == null ? 36 : cfg.margin) + 'px');
+      root.style.setProperty('--reading-tracking', (cfg.letterSpacing == null ? 0.012 : cfg.letterSpacing) + 'em');
+      root.style.setProperty('--reading-weight', String(cfg.fontWeight || 400));
+      const w = TEXT_WIDTHS.find(x => x.id === String(cfg.textWidth || 'auto')) || TEXT_WIDTHS[0];
+      root.style.setProperty('--reading-measure', w.id === 'fill' ? '100%' : (w.px + 'px'));
       // 1.9.0：PDF/扫描版的亮度与对比度（老扫描件的底色发灰、字发虚，调一下能舒服很多）
       root.style.setProperty('--rd-pdf-b', String(cfg.pdfBright ?? 1));
       root.style.setProperty('--rd-pdf-c', String(cfg.pdfContrast ?? 1));
@@ -144,6 +220,8 @@
           rendition.themes.fontSize(cfg.fontSize + 'px');
           rendition.themes.override('line-height', String(cfg.lineHeight));
           rendition.themes.font((FONTS.find(f => f.id === cfg.font) || FONTS[0]).css);
+          rendition.themes.override('font-weight', String(cfg.fontWeight || 400));
+          rendition.themes.override('letter-spacing', (cfg.letterSpacing == null ? 0.012 : cfg.letterSpacing) + 'em');
         } catch (_) {}
       }
       mobiFrames.forEach(decorateFrame);
@@ -166,45 +244,126 @@
       if (sec > 0) api('/reading/heartbeat', { method: 'POST', body: JSON.stringify({ bookId: b.id, seconds: sec }) }).catch(() => {});
     }, 15000);
 
-    // ---------------- 工具栏 ----------------
-    const tocBtn = h('button', { class: 'rd-ic', title: '目录 (T)' }, '☰');
-    const aiBtn = h('button', { class: 'rd-ic', title: 'AI 助手' }, '✦');
-    const setBtn = h('button', { class: 'rd-ic', title: '阅读设置' }, 'Aa');
-    const bmBtn = h('button', { class: 'rd-ic', title: '添加书签 (B)' }, '🔖');
-    const noteBtn = h('button', { class: 'rd-ic', title: '书签与笔记' }, '✎');
-    const ttsBtn = h('button', { class: 'rd-ic', title: '朗读 (P)' }, '🔊');
-    const fullBtn = h('button', { class: 'rd-ic', title: '单页全屏 (F)' }, '⤢');
-    const exitBtn = h('button', { class: 'rd-ic', title: '退出 (Esc)' }, '✕');
+    // ---------------- 图标 ----------------
+    const ICONS = {
+      back: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>',
+      prev: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>',
+      next: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>',
+      list: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1"/><circle cx="3.5" cy="12" r="1"/><circle cx="3.5" cy="18" r="1"/></svg>',
+      ai: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/></svg>',
+      gear: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>',
+      bookmark: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h12v17l-6-4-6 4z"/></svg>',
+      volume: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 010 7"/><path d="M19 6a8.5 8.5 0 010 12"/></svg>',
+      focus: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>',
+      close: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+      check: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>',
+      book: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6c-2-1.5-5-2-8-1.5v13c3-.5 6 0 8 1.5 2-1.5 5-2 8-1.5v-13c-3-.5-6 0-8 1.5z"/><path d="M12 6v13"/></svg>',
+      search: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg>',
+      minus: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M5 12h14"/></svg>',
+      plus: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>'
+    };
+    const iconBtn = (svg, title, onclick, cls) => {
+      const btn = h('button', { class: 'icon-button ' + (cls || ''), title, 'aria-label': title, type: 'button', html: svg });
+      if (onclick) btn.addEventListener('click', onclick);
+      return btn;
+    };
 
-    bar.append(tocBtn, titleEl, posEl, h('div', { class: 'rd-grow' }), aiBtn, setBtn, bmBtn, noteBtn, ttsBtn, fullBtn, exitBtn);
+    // ---------------- 顶栏 ----------------
+    const backBtn = iconBtn(ICONS.back, '返回 (Esc)', () => close());
+    const tocBtn = iconBtn(ICONS.list, '阅读导航：目录 / 搜索 / 书签 / 笔记 (T)', () => toggleDrawer(tocPanel));
+    const aiBtn = iconBtn(ICONS.ai, '阅读助手（AI）', () => toggleAi());
+    const setBtn = iconBtn(ICONS.gear, '排版与背景', () => toggleSheet());
+    const bmBtn = iconBtn(ICONS.bookmark, '添加书签 (B)', addBookmark);
+    const noteBtn = iconBtn(ICONS.bookmark, '书签与笔记', () => { navTab = 'notes'; toggleDrawer(tocPanel, true); });
+    const ttsBtn = iconBtn(ICONS.volume, '朗读 (P)', () => { if (ttsState.active) stopTts(); else startTts(); });
+    const fullBtn = iconBtn(ICONS.focus, '沉浸阅读 (F)', toggleFullscreen);
 
-    // ---------------- 侧栏：目录 ----------------
-    const tocPanel = h('aside', { class: 'rd-drawer rd-toc' });
-    const tocList = h('div', { class: 'rd-drawer-body' });
-    tocPanel.append(h('div', { class: 'rd-drawer-head' },
-      h('span', {}, '目录'), h('span', { class: 'rd-toc-count' }, ''),
-      h('button', { class: 'rd-x', onclick: () => toggleDrawer(tocPanel, false) }, '✕')), tocList);
+    const identity = h('div', { class: 'reader-identity' },
+      titleEl,
+      h('span', { class: 'reader-meta' }, subEl, posEl, fmtEl));
+
+    // 中间操作区：上一页/下一页 + 导航 + 书签 + 朗读 + AI + 设置 + 沉浸
+    const actionNav = h('nav', { class: 'reader-actions' },
+      h('span', { class: 'reader-pager' },
+        iconBtn(ICONS.prev, '上一页 (←)', () => prevPage()),
+        iconBtn(ICONS.next, '下一页 (→)', () => nextPage())),
+      tocBtn, bmBtn, noteBtn, ttsBtn, aiBtn, setBtn, fullBtn);
+
+    header.append(backBtn, identity, actionNav);
+    const restoreBtn = h('button', { class: 'reader-restore-chrome', type: 'button', title: '显示工具栏', onclick: () => root.classList.toggle('chrome-visible') }, '☰ 工具栏');
+    const immersProg = h('div', { class: 'reader-immersive-progress' }, h('span', {}));
+
+    // ---------------- 侧栏：导航（目录 / 搜索 / 书签 / 笔记） ----------------
+    const tocPanel = h('aside', { class: 'reader-panel toc-panel reader-navigator' });
+    const navTabs = h('div', { class: 'reader-nav-tabs' });
+    const tocList = h('div', { class: 'rd-drawer-body chapter-list' });
+    const searchBox = h('input', { type: 'search', class: 'reader-search-input', placeholder: '输入关键词搜索本书内容', maxlength: '80', 'aria-label': '搜索本书内容' });
+    const searchStatus = h('div', { class: 'reader-search-status' });
+    const searchResults = h('div', { class: 'chapter-list reader-search-results' });
+    const navContent = h('div', { class: 'reader-nav-content' });
+    const aiPanel = h('aside', { class: 'reader-panel rd-ai' });
+    const annPanel = h('aside', { class: 'reader-panel note-panel rd-ann' });
+    const annList = h('div', { class: 'rd-drawer-body' });
+    const annCount = h('span', { class: 'rd-badge' }, '');
+
+    let navTab = 'toc';
+    const NAV_TABS = [['toc', '目录'], ['search', '搜索'], ['bookmarks', '书签'], ['notes', '笔记']];
+    function renderNavTabs() {
+      navTabs.innerHTML = '';
+      for (const [id, label] of NAV_TABS) {
+        navTabs.append(h('button', { type: 'button', 'aria-selected': navTab === id ? 'true' : 'false', class: navTab === id ? 'selected' : '', onclick: () => { navTab = id; renderNavTabs(); renderNavContent(); } }, label));
+      }
+    }
+    function renderNavContent() {
+      navContent.innerHTML = '';
+      if (navTab === 'toc') {
+        renderToc();
+        navContent.append(tocList);
+      } else if (navTab === 'search') {
+        renderSearch();
+        navContent.append(searchBox, searchStatus, searchResults);
+      } else {
+        renderAnnList();
+        if (navTab === 'notes') {
+          const add = h('button', { class: 'btn ghost sm', style: 'width:100%;margin-bottom:10px', onclick: () => addWholeBookNote() }, '＋ 添加整书备注');
+          navContent.append(add);
+        }
+        navContent.append(annList);
+      }
+    }
+    function refreshAnnBadge() {
+      annCount.textContent = anns.length ? String(anns.length) : '';
+      if (navTab === 'bookmarks' || navTab === 'notes') renderNavListOnly();
+    }
+    function renderNavListOnly() {
+      if (navTab !== 'bookmarks' && navTab !== 'notes') return;
+      annList.innerHTML = '';
+      fillAnnList();
+    }
+    function addWholeBookNote() {
+      const text = prompt('写下整本书的想法：', '');
+      if (text == null || !text.trim()) return;
+      api(`/books/${b.id}/annotations`, { method: 'POST', body: JSON.stringify({ type: 'note', quote: '', note: text.trim(), pos: Math.round(body.scrollTop) }) })
+        .then(r => { anns.push(r.annotation); refreshAnnBadge(); renderNavContent(); }).catch(e => alert(e.message));
+    }
 
     function renderToc() {
       tocList.innerHTML = '';
-      const count = tocList.parentNode.querySelector('.rd-toc-count');
+      const count = tocPanel.querySelector('.rd-toc-count');
       if (count) count.textContent = toc.length ? String(toc.length) : '';
       if (!toc.length) {
         tocList.append(h('div', { class: 'rd-empty' },
           h('p', {}, '这本书还没有目录。'),
           h('button', { class: 'btn sm', onclick: async e => {
             e.target.disabled = true; e.target.textContent = '生成中…';
-            try {
-              const r = await api(`/books/${b.id}/toc`, { method: 'POST', body: '{}' });
-              toc = r.toc || [];
-              renderToc();
-            } catch (err) { alert(err.message); }
+            try { const r = await api(`/books/${b.id}/toc`, { method: 'POST', body: '{}' }); toc = r.toc || []; renderToc(); }
+            catch (err) { alert(err.message); }
             e.target.disabled = false; e.target.textContent = '为本书建立目录';
           } }, '为本书建立目录')));
         return;
       }
-      toc.forEach((t, i) => {
-        const item = h('div', { class: 'rd-toc-item lv' + (t.level || 1), onclick: () => { goToc(t); toggleDrawer(tocPanel, false); } },
+      toc.forEach((t) => {
+        const item = h('button', { type: 'button', class: 'rd-toc-item lv' + (t.level || 1), onclick: () => { goToc(t); if (window.innerWidth <= 760) toggleDrawer(null, false); } },
           h('span', { class: 'rd-toc-label' }, t.label));
         tocList.append(item);
       });
@@ -212,45 +371,197 @@
 
     function goToc(t) {
       if (rendition) {
-        try {
-          if (t.href) return rendition.display(t.href);
-          if (t.cfi) return rendition.display(t.cfi);
-          if (t.idx != null && book) {
-            const spineItem = book.spine.get(t.idx);
-            if (spineItem) return rendition.display(spineItem.href);
+        // 目录 href 可能带锚点（c2.xhtml#note1），先带锚点试、找不到再退回章节本身
+        const raw = t.href ? String(t.href) : '';
+        const bare = raw.split('#')[0];
+        const spine = book && book.spine;
+        const valid = (c) => {
+          try {
+            if (!c) return false;
+            if (typeof c === 'string' && c.indexOf('/skip/') === 0) return false; // 跳过章节
+            if (spine && typeof spine.get === 'function') {
+              const it = spine.get(c);
+              if (it && (it.linear === false || it.linear === 'no')) return false;
+            }
+          } catch (_) {}
+          return true;
+        };
+        // 目录里存在「指向非正文节点（如封面/版权页以外、或 spine 标记 linear=no）」的条目时，
+        // epub.js 直接报 No Section Found。逐个候选试，且只尝试 spine 里真实存在的 href。
+        const candidates = [];
+        const push = (c) => { if (c && valid(c) && !candidates.includes(c)) candidates.push(c); };
+        if (raw) push(raw);
+        if (bare && bare !== raw) push(bare);
+        if (t.cfi) push(t.cfi);
+        if (t.idx != null && spine) {
+          const it = typeof spine.get === 'function' ? spine.get(t.idx) : spine[t.idx];
+          if (it && it.href) push(it.href);
+        }
+        (async () => {
+          for (const c of candidates) {
+            try { await rendition.display(c); return; } catch (_) {}
           }
-        } catch (_) {}
+          // 最后兜底：按目录顺序在 spine 里的位置直接显示
+          try {
+            const i = Math.max(0, toc.indexOf(t));
+            const it = spine && (typeof spine.get === 'function' ? spine.get(i) : spine[i]);
+            if (it && it.href) await rendition.display(it.href);
+          } catch (_) {}
+        })();
+        return;
       }
       if (pdfDoc && t.page) { pdfPage = t.page; if (pdfMode === 'scroll') scrollToPdfPage(t.page); else renderPdfPage(); return; }
       if (txtView && t.line != null) {
-        // 1.8.0：文本分块加载，目标段落可能还没渲染 → 交给 buildText 里的跳转函数
         if (txtGotoLine) txtGotoLine(t.line);
-        else {
-          const p = txtParas[t.line - txtBase];
-          if (p) p.scrollIntoView({ block: 'start', behavior: 'smooth' });
-        }
+        else { const p = txtParas[t.line - txtBase]; if (p) p.scrollIntoView({ block: 'start', behavior: 'smooth' }); }
         return;
       }
     }
 
-    // ---------------- 侧栏：笔记 ----------------
-    const annPanel = h('aside', { class: 'rd-drawer rd-ann' });
-    const annList = h('div', { class: 'rd-drawer-body' });
-    const annCount = h('span', { class: 'rd-badge' }, '');
-    function refreshAnnBadge() {
-      annCount.textContent = anns.length ? String(anns.length) : '';
-      noteBtn.textContent = anns.length ? '✎' + anns.length : '✎';
+    // ---- 书内搜索（对标 nas-reader 的「搜索」页签） ----
+    function renderSearch() {
+      searchStatus.innerHTML = '';
+      searchResults.innerHTML = '';
+      const q = searchQuery.trim();
+      if (!q) { searchStatus.append(h('small', { class: 'muted' }, '按关键词查找本书内容')); return; }
+      if (!searchHits.length) { searchStatus.append(h('small', { class: 'muted' }, '没有找到匹配的文字')); return; }
+      if (searchHits.length >= 300) searchStatus.append(h('small', { class: 'muted' }, '显示前 300 处命中'));
+      searchHits.forEach((hit, i) => {
+        const pre = hit.text.slice(Math.max(0, hit.i - 18), hit.i);
+        const match = hit.text.slice(hit.i, hit.i + hit.term.length);
+        const post = hit.text.slice(hit.i + hit.term.length, hit.i + hit.term.length + 22);
+        searchResults.append(h('button', { type: 'button', class: 'rd-toc-item' + (i === searchIdx ? ' on' : ''), onclick: () => { searchIdx = i; goSearchHit(hit); renderSearch(); } },
+          h('strong', {}, hit.label),
+          h('span', {}, pre, h('mark', {}, match), post)));
+      });
     }
-    function renderAnnList() {
-      annList.innerHTML = '';
+    function goSearchHit(hit) {
+      if (hit.page && pdfDoc) { pdfPage = hit.page; if (pdfMode === 'scroll') scrollToPdfPage(hit.page); else renderPdfPage(); return; }
+      if (hit.line != null && txtGotoLine) { txtGotoLine(hit.line); return; }
+      if (hit.cfi && rendition) { rendition.display(hit.cfi); return; }
+      if (hit.node) { try { hit.node.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (_) {} }
+    }
+    async function runSearch() {
+      const q = searchBox.value.trim();
+      searchQuery = q; searchHits = []; searchIdx = -1;
+      if (!q) { renderSearch(); return; }
+      searchStatus.innerHTML = ''; searchStatus.append(h('small', { class: 'muted' }, '正在搜索…'));
+      const term = q.toLowerCase();
+      try {
+        if (rendition) {
+          const all = [];
+          const bookObj = book || rendition.book;
+          let rendContents = [];
+          try { rendContents = rendition.getContents() || []; } catch (_) { rendContents = []; }
+          const spine = bookObj.spine || [];
+          for (let si = 0; si < spine.length && all.length < 300; si++) {
+            const item = typeof spine.get === 'function' ? spine.get(si) : spine[si];
+            if (!item) continue;
+            try {
+              // 章节正文：已经渲染过的章节（rendition 内容）优先，没渲染的用 book.load 拿文档
+              let text = '';
+              try {
+                const el = rendContents[si];
+                const d = el && el.document;
+                if (d && d.body) text = String(d.body.textContent || '');
+              } catch (_) {}
+              let doc = null;
+              if (!text) {
+                try { doc = await bookObj.load(item.href); } catch (_) { doc = null; }
+                if (doc && doc.body) text = String(doc.body.textContent || '');
+              }
+              text = text.replace(/\s+/g, ' ').trim();
+              if (!text) continue;
+              const lower = text.toLowerCase();
+              let idx = lower.indexOf(term);
+              while (idx >= 0 && all.length < 300) {
+                all.push({ href: item.href, idx, text: text.slice(Math.max(0, idx - 30), idx + term.length + 30).trim(), i: 30, term: q, label: (doc && doc.querySelector && doc.querySelector('h1,h2,h3')) ? doc.querySelector('h1,h2,h3').textContent : '' });
+                idx = lower.indexOf(term, idx + term.length);
+              }
+            } catch (_) {}
+          }
+          searchHits = all;
+          searchResults.innerHTML = '';
+          if (!all.length) { renderSearch(); return; }
+          searchHits.forEach((hit, i) => {
+            searchResults.append(h('button', { type: 'button', class: 'rd-toc-item' + (i === searchIdx ? ' on' : ''), onclick: async () => {
+              searchIdx = i;
+              goToc(hit);
+              renderSearch();
+              setTimeout(() => {
+                try {
+                  const c = rendition.getContents()[0];
+                  if (c && c.document) {
+                    const walker = c.document.createTreeWalker(c.document.body, NodeFilter.SHOW_TEXT);
+                    let n;
+                    while ((n = walker.nextNode())) {
+                      if ((n.textContent || '').toLowerCase().includes(term)) {
+                        const range = c.document.createRange();
+                        range.selectNodeContents(n);
+                        const sel = c.window.getSelection();
+                        sel.removeAllRanges(); sel.addRange(range);
+                        n.parentElement.scrollIntoView({ block: 'center' });
+                        break;
+                      }
+                    }
+                  }
+                } catch (_) {}
+              }, 300);
+            } }, h('span', {}, (hit.label ? hit.label + ' · ' : '') + hit.text)));
+          });
+          if (navTab === 'search') searchStatus.innerHTML = '';
+          searchStatus.append(h('small', { class: 'muted' }, `找到 ${all.length} 处`));
+          return;
+        }
+        if (pdfDoc) {
+          const pages = [];
+          for (let p = 1; p <= pdfDoc.numPages && pages.length < 300; p++) {
+            const pg = await pdfDoc.getPage(p);
+            const tc = await pg.getTextContent();
+            const text = (tc.items || []).map(x => x.str || '').join(' ');
+            let idx = text.toLowerCase().indexOf(term);
+            while (idx >= 0 && pages.length < 300) {
+              pages.push({ page: p, text: text.slice(Math.max(0, idx - 30), idx + term.length + 30), i: 30, term: q, label: '第 ' + p + ' 页' });
+              idx = text.toLowerCase().indexOf(term, idx + term.length);
+            }
+          }
+          searchHits = pages;
+          renderSearch();
+          return;
+        }
+        if (txtView) {
+          const hits = [];
+          txtParas.forEach(p => {
+            const text = p.innerText || '';
+            let idx = text.toLowerCase().indexOf(term);
+            while (idx >= 0 && hits.length < 300) {
+              hits.push({ line: Number(p.getAttribute('data-line')), text, i: idx, term: q, label: '第 ' + p.getAttribute('data-line') + ' 段', node: p });
+              idx = text.toLowerCase().indexOf(term, idx + term.length);
+            }
+          });
+          searchHits = hits;
+          renderSearch();
+          return;
+        }
+        renderSearch();
+      } catch (_) { searchStatus.innerHTML = ''; searchStatus.append(h('small', { class: 'muted' }, '搜索失败，请重试')); }
+    }
+    let searchTimer = null;
+    searchBox.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 300); });
+
+    // ---------------- 侧栏：笔记 ----------------
+    function fillAnnList() {
+      const types = navTab === 'bookmarks' ? ['bookmark'] : (navTab === 'notes' ? ['note', 'highlight'] : ['bookmark', 'highlight', 'note']);
       if (!anns.length) {
         annList.append(h('div', { class: 'rd-empty' }, h('p', {}, '还没有书签和笔记。'), h('p', { class: 'sm' }, '选中正文可高亮或记笔记。')));
         return;
       }
       const group = { bookmark: '书签', highlight: '高亮', note: '笔记' };
-      for (const type of ['bookmark', 'highlight', 'note']) {
+      let shown = 0;
+      for (const type of types) {
         const list = anns.filter(a => a.type === type).sort((x, y) => y.createdAt - x.createdAt);
         if (!list.length) continue;
+        shown += list.length;
         annList.append(h('div', { class: 'rd-ann-group' }, group[type] + ' · ' + list.length));
         for (const a of list) {
           const del = h('button', { class: 'rd-ann-del', title: '删除', onclick: async e => {
@@ -259,17 +570,19 @@
               await api(`/books/${b.id}/annotations/${a.id}`, { method: 'DELETE' });
               anns = anns.filter(x => x.id !== a.id);
               if (rendition && a.cfi) { try { rendition.annotations.remove(a.cfi, 'highlight'); } catch (_) {} }
-              renderAnnList(); refreshAnnBadge();
+              refreshAnnBadge(); renderNavContent();
             } catch (err) { alert(err.message); }
           } }, '✕');
-          const item = h('div', { class: 'rd-ann-item', onclick: () => jumpTo(a) },
+          const item = h('div', { class: 'note-item rd-ann-item', onclick: () => jumpTo(a) },
             h('div', { class: 'rd-ann-meta' }, a.page ? `第 ${a.page} 页` : (a.percent != null ? Math.round(a.percent * 100) + '%' : (a.pos != null ? '位置记录' : ''))),
-            a.quote ? h('div', { class: 'rd-ann-quote' }, a.quote) : null,
-            a.note ? h('div', { class: 'rd-ann-note' }, a.note) : null, del);
+            a.quote ? h('blockquote', { class: 'rd-ann-quote' }, a.quote) : null,
+            a.note ? h('p', { class: 'rd-ann-note' }, a.note) : null, del);
           annList.append(item);
         }
       }
+      if (!shown) annList.append(h('div', { class: 'rd-empty' }, h('p', {}, '这里还没有内容。')));
     }
+    function renderAnnList() { annList.innerHTML = ''; fillAnnList(); }
     function jumpTo(a) {
       if (rendition && a.cfi) { rendition.display(a.cfi); return; }
       if (pdfDoc && a.page) { pdfPage = a.page; if (pdfMode === 'scroll') scrollToPdfPage(a.page); else renderPdfPage(); return; }
@@ -277,10 +590,12 @@
     }
     const exportBtn = h('button', { class: 'btn sm ghost' }, '导出笔记');
     exportBtn.addEventListener('click', exportNotes);
-    annPanel.append(h('div', { class: 'rd-drawer-head' },
-      h('span', {}, '书签与笔记'), annCount,
-      h('div', { class: 'rd-grow' }), exportBtn,
-      h('button', { class: 'rd-x', onclick: () => toggleDrawer(annPanel, false) }, '✕')), annList);
+    tocPanel.append(
+      h('div', { class: 'section-heading' }, h('h2', {}, '阅读导航'), h('span', { class: 'rd-toc-count' }, ''), iconBtn(ICONS.close, '关闭面板', () => toggleDrawer(null, false))),
+      navTabs, navContent);
+    annPanel.append(
+      h('div', { class: 'section-heading' }, h('h2', {}, '书签与笔记'), annCount, h('div', { class: 'rd-grow' }), exportBtn, iconBtn(ICONS.close, '关闭面板', () => toggleDrawer(annPanel, false))),
+      annList);
 
     function exportNotes() {
       if (!anns.length) return alert('还没有书签或笔记');
@@ -305,130 +620,229 @@
       setTimeout(() => URL.revokeObjectURL(a.href), 3000);
     }
 
-    // ---------------- 设置面板（字号 / 字体和间距 / 背景 + 底纹） ----------------
-    const sheet = h('div', { class: 'rd-sheet' });
-    const fsVal = h('span', { class: 'rd-fs-val' }, String(cfg.fontSize));
-    const bgRow = h('div', { class: 'rd-bg-row' });
-    const txRow = h('div', { class: 'rd-tx-row' });
+    // ---------------- 设置面板（对标 nas-reader：常用 / 版式 / 更多 三页签） ----------------
+    const sheet = h('aside', { class: 'reader-panel settings-panel', 'aria-label': '排版与背景' });
+    let settingsTab = 'common';
+    const sheetBody = h('div', { class: 'settings-body' });
+    const settingsTabsBar = h('div', { class: 'reader-tabs' });
+    const SETTING_TABS = [['common', '常用'], ['layout', '版式'], ['more', '更多']];
 
-    function renderBg() {
-      bgRow.innerHTML = '';
-      for (const p of BG_PRESETS) {
-        bgRow.append(h('button', {
-          class: 'rd-bg' + (cfg.theme === p.id ? ' on' : ''), title: p.name,
-          style: `background:${p.bg};color:${p.fg}`,
-          onclick: () => { cfg.theme = p.id; saveCfg(cfg); applyTheme(); renderBg(); }
-        }, h('span', {}, p.fg === '#1f2328' ? '' : '')));
-      }
-      txRow.innerHTML = '';
-      for (const t of TEXTURES) {
-        txRow.append(h('button', {
-          class: 'rd-tx' + (cfg.texture === t.id ? ' on' : ''), onclick: () => {
-            cfg.texture = t.id; saveCfg(cfg); applyTheme(); renderBg();
-          }
-        }, t.name));
-      }
+    function saveCfgAndApply(patch) {
+      Object.assign(cfg, patch);
+      saveCfg(cfg);
+      applyTheme();
     }
 
-    sheet.append(
-      h('div', { class: 'rd-sheet-head' },
-        h('span', {}, '阅读设置'),
-        h('div', { class: 'rd-grow' }),
-        h('button', { class: 'rd-x', onclick: () => toggleSheet(false) }, '✕')),
-      h('div', { class: 'rd-sheet-body' },
-        h('div', { class: 'rd-sec' },
-          h('div', { class: 'rd-sec-t' }, '字号'),
-          h('div', { class: 'rd-fs-row' },
-            h('button', { class: 'rd-fs-btn', onclick: () => bumpFont(-1) }, '−'),
-            fsVal,
-            h('button', { class: 'rd-fs-btn', onclick: () => bumpFont(1) }, '＋'),
-            h('button', { class: 'rd-more-btn', onclick: () => toggleAdv(true) }, '字体和间距'))),
-        h('div', { class: 'rd-sec' },
-          h('div', { class: 'rd-sec-t' }, '背景'),
-          bgRow,
-          h('div', { class: 'rd-sec-sub' }, '底纹'), txRow),
-        // 1.9.0：PDF / 扫描版的亮度、对比度（只作用于页面图像，不影响界面）
-        h('div', { class: 'rd-sec' },
-          h('div', { class: 'rd-sec-t' }, 'PDF 亮度 / 对比度'),
+    function labelRow(title, control, hint) {
+      return h('label', { class: 'setting-row' }, h('span', { class: 'setting-name' }, title, hint ? h('small', {}, hint) : null), control);
+    }
+    function rangeRow(title, min, max, step, val, fmt, oninput) {
+      const out = h('span', { class: 'setting-val' }, fmt(val));
+      const input = h('input', { type: 'range', min: String(min), max: String(max), step: String(step), value: String(val), 'aria-label': title });
+      input.addEventListener('input', () => { const v = +input.value; out.textContent = fmt(v); oninput(v); });
+      return labelRow(title, h('span', { class: 'setting-range' }, out, input));
+    }
+    function selectRow(title, opts, val, onchange) {
+      const sel = h('select', { 'aria-label': title });
+      for (const [v, t] of opts) sel.append(h('option', { value: v }, t));
+      sel.value = String(val);
+      sel.addEventListener('change', () => onchange(sel.value));
+      return labelRow(title, sel);
+    }
+    function toggleRow(title, checked, onchange) {
+      const inp = h('input', { type: 'checkbox' });
+      inp.checked = !!checked;
+      inp.addEventListener('change', () => onchange(inp.checked));
+      return h('label', { class: 'reader-toggle setting-row' }, h('span', { class: 'setting-name' }, title), inp);
+    }
+
+    // 顶部缩放条（字号 − 百分比 + 双栏切换），对标 .reader-scale-bar
+    const scaleVal = h('output', { class: 'reader-scale-value' }, '');
+    const scaleMinus = iconBtn(ICONS.minus, '缩小文字', () => bumpFont(-1));
+    const scalePlus = iconBtn(ICONS.plus, '放大文字', () => bumpFont(1));
+    const scaleReset = h('button', { class: 'btn sm ghost', type: 'button' }, '恢复默认字号');
+    const scaleBar = h('div', { class: 'reader-scale-bar' }, h('span', { class: 'reader-scale-label' }, '文字缩放'), scaleMinus, scaleVal, scalePlus, scaleReset);
+
+    function renderSettings() {
+      settingsTabsBar.innerHTML = '';
+      for (const [id, label] of SETTING_TABS) {
+        settingsTabsBar.append(h('button', { type: 'button', 'aria-pressed': settingsTab === id ? 'true' : 'false', class: settingsTab === id ? 'selected' : '', onclick: () => { settingsTab = id; renderSettings(); } }, label));
+      }
+      sheetBody.innerHTML = '';
+
+      if (settingsTab === 'common') {
+        // 书页背景
+        const themePicker = h('fieldset', { class: 'reader-theme-picker' }, h('legend', {}, '书页背景'));
+        const curMode = cfg.themeMode || 'light';
+        for (const t of THEME_MODES) {
+          const sw = h('button', { type: 'button', class: 'theme-swatch swatch-' + t.id + (curMode === t.id ? ' active' : ''), 'aria-pressed': curMode === t.id ? 'true' : 'false',
+            onclick: () => {
+              if (t.preset) { cfg.theme = t.preset; }
+              cfg.themeMode = t.id;
+              saveCfg(cfg); applyTheme(); renderSettings();
+            } }, h('span', { class: 'swatch-ic', html: curMode === t.id ? ICONS.check : ICONS.book }), t.name);
+          themePicker.append(sw);
+        }
+        sheetBody.append(themePicker);
+
+        // 排版预设
+        const presets = h('div', { class: 'type-presets' });
+        for (const p of TYPE_PRESETS) {
+          const active = Object.entries(p.cfg).every(([k, v]) => cfg[k] === v);
+          presets.append(h('button', { type: 'button', class: active ? 'selected' : '', 'aria-pressed': active ? 'true' : 'false',
+            onclick: () => { saveCfgAndApply(p.cfg); renderSettings(); } }, p.name));
+        }
+        sheetBody.append(h('div', { class: 'reading-section-label' }, '排版预设'), presets);
+
+        sheetBody.append(
+          rangeRow('字号', 12, 42, 1, cfg.fontSize, v => v + 'px', v => { cfg.fontSize = v; saveCfg(cfg); applyTheme(); scaleVal.textContent = Math.round(v / 20 * 100) + '%'; }),
+          rangeRow('行距', 1.3, 2.4, 0.05, cfg.lineHeight, v => v.toFixed(2) + ' 倍', v => { cfg.lineHeight = v; saveCfg(cfg); applyTheme(); }),
+          rangeRow('段距', 0.5, 2, 0.1, cfg.paraSpace, v => v.toFixed(1) + ' 倍', v => { cfg.paraSpace = v; saveCfg(cfg); applyTheme(); })
+        );
+
+        // 背景色板 + 底纹（本项目自有）
+        const bgRow = h('div', { class: 'rd-bg-row' });
+        for (const p of BG_PRESETS) {
+          bgRow.append(h('button', { type: 'button', class: 'rd-bg' + (cfg.theme === p.id ? ' on' : ''), title: p.name, style: `background:${p.bg};color:${p.fg}`,
+            onclick: () => { cfg.theme = p.id; cfg.themeMode = isDarkBg(p.id) ? 'dark' : (p.id === 'cream' || p.id === 'sand' ? 'warm' : 'light'); saveCfg(cfg); applyTheme(); renderSettings(); } }));
+        }
+        const txRow = h('div', { class: 'rd-tx-row' });
+        for (const t of TEXTURES) {
+          txRow.append(h('button', { type: 'button', class: 'rd-tx' + (cfg.texture === t.id ? ' on' : ''), onclick: () => { cfg.texture = t.id; saveCfg(cfg); applyTheme(); renderSettings(); } }, t.name));
+        }
+        sheetBody.append(h('div', { class: 'rd-sec-sub' }, '更多背景色'), bgRow, h('div', { class: 'rd-sec-sub' }, '底纹'), txRow);
+      }
+
+      if (settingsTab === 'layout') {
+        sheetBody.append(
+          selectRow('字体', FONTS.map(f => [f.id, f.name]), cfg.font, v => { cfg.font = v; saveCfg(cfg); applyTheme(); }),
+          selectRow('字重', [['400', '常规'], ['500', '中等'], ['600', '加粗']], cfg.fontWeight || 400, v => { cfg.fontWeight = +v; saveCfg(cfg); applyTheme(); }),
+          rangeRow('页边距', 16, 80, 1, cfg.margin == null ? 36 : cfg.margin, v => v + 'px', v => { cfg.margin = v; saveCfg(cfg); applyTheme(); }),
+          rangeRow('字距', 0, 0.15, 0.002, cfg.letterSpacing == null ? 0.012 : cfg.letterSpacing, v => (v * 100).toFixed(1) + '%', v => { cfg.letterSpacing = v; saveCfg(cfg); applyTheme(); }),
+          selectRow('阅读宽度', TEXT_WIDTHS.map(w => [w.id, w.name]), cfg.textWidth || 'auto', v => { cfg.textWidth = v; saveCfg(cfg); applyTheme(); }),
+          selectRow('书页外观', PAPER_EFFECTS.map(p => [p.id, p.name]), cfg.paperEffect || 'soft', v => { cfg.paperEffect = v; saveCfg(cfg); applyTheme(); }),
+          selectRow('章节提示', [['off', '关闭'], ['screens', '剩余屏数'], ['time', '预计时间']], cfg.chapterInfo || 'screens', v => { cfg.chapterInfo = v; saveCfg(cfg); applyTheme(); refreshChapterInfo(); })
+        );
+      }
+
+      if (settingsTab === 'more') {
+        if ('wakeLock' in navigator) {
+          sheetBody.append(toggleRow('保持屏幕常亮', cfg.keepAwake, async on => {
+            cfg.keepAwake = on; saveCfg(cfg);
+            if (on) { try { wakeLock = await navigator.wakeLock.request('screen'); } catch (_) { rdToast('当前环境不支持保持常亮'); cfg.keepAwake = false; saveCfg(cfg); } }
+            else if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
+          }));
+        }
+        sheetBody.append(
+          toggleRow('点击左右两侧翻页', cfg.tapToTurn !== false, on => { cfg.tapToTurn = on; saveCfg(cfg); }),
+          toggleRow('左右滑动翻页', cfg.swipeToTurn !== false, on => { cfg.swipeToTurn = on; saveCfg(cfg); }),
+          // PDF 亮度 / 对比度（本项目自有，放在「更多」）
+          h('h3', { class: 'reading-section-label' }, 'PDF 亮度 / 对比度'),
           h('div', { class: 'rd-tone-row' },
             h('span', { class: 'rd-tone-l' }, '亮度'),
-            h('input', {
-              type: 'range', min: '0.5', max: '1.8', step: '0.02', class: 'rd-range',
-              value: String(cfg.pdfBright ?? 1),
-              oninput: e => {
-                cfg.pdfBright = +e.target.value; saveCfg(cfg);
-                root.style.setProperty('--rd-pdf-b', String(cfg.pdfBright));
-                e.target.nextSibling.textContent = Math.round(cfg.pdfBright * 100) + '%';
-              }
-            }),
+            h('input', { type: 'range', min: '0.5', max: '1.8', step: '0.02', class: 'rd-range', value: String(cfg.pdfBright ?? 1), oninput: e => { cfg.pdfBright = +e.target.value; saveCfg(cfg); root.style.setProperty('--rd-pdf-b', String(cfg.pdfBright)); e.target.nextSibling.textContent = Math.round(cfg.pdfBright * 100) + '%'; } }),
             h('span', { class: 'rd-range-v' }, Math.round((cfg.pdfBright ?? 1) * 100) + '%')),
           h('div', { class: 'rd-tone-row' },
             h('span', { class: 'rd-tone-l' }, '对比度'),
-            h('input', {
-              type: 'range', min: '0.6', max: '2.2', step: '0.02', class: 'rd-range',
-              value: String(cfg.pdfContrast ?? 1),
-              oninput: e => {
-                cfg.pdfContrast = +e.target.value; saveCfg(cfg);
-                root.style.setProperty('--rd-pdf-c', String(cfg.pdfContrast));
-                e.target.nextSibling.textContent = Math.round(cfg.pdfContrast * 100) + '%';
-              }
-            }),
+            h('input', { type: 'range', min: '0.6', max: '2.2', step: '0.02', class: 'rd-range', value: String(cfg.pdfContrast ?? 1), oninput: e => { cfg.pdfContrast = +e.target.value; saveCfg(cfg); root.style.setProperty('--rd-pdf-c', String(cfg.pdfContrast)); e.target.nextSibling.textContent = Math.round(cfg.pdfContrast * 100) + '%'; } }),
             h('span', { class: 'rd-range-v' }, Math.round((cfg.pdfContrast ?? 1) * 100) + '%')),
-          h('button', {
-            class: 'rd-more-btn',
-            onclick: () => {
-              cfg.pdfBright = 1; cfg.pdfContrast = 1; saveCfg(cfg);
-              root.style.setProperty('--rd-pdf-b', '1');
-              root.style.setProperty('--rd-pdf-c', '1');
-              notify('已恢复默认');
-            }
-          }, '恢复默认'))),
-      h('div', { class: 'rd-adv' },
-        h('div', { class: 'rd-adv-head' }, h('span', {}, '字体与间距'), h('button', { class: 'rd-x', onclick: () => toggleAdv(false) }, '✕')),
-        h('div', { class: 'rd-sec' }, h('div', { class: 'rd-sec-t' }, '字体'),
-          (() => {
-            const wrap = h('div', { class: 'rd-font-row' });
-            for (const f of FONTS) {
-              wrap.append(h('button', {
-                class: 'rd-font' + (cfg.font === f.id ? ' on' : ''), style: 'font-family:' + f.css,
-                onclick: () => { cfg.font = f.id; saveCfg(cfg); applyTheme(); wrap.querySelectorAll('.rd-font').forEach(x => x.classList.remove('on')); wrap.children[FONTS.indexOf(f)].classList.add('on'); }
-              }, f.name));
-            }
-            return wrap;
-          })()),
-        h('div', { class: 'rd-sec' }, h('div', { class: 'rd-sec-t' }, '行距'),
-          h('input', { type: 'range', min: '1.2', max: '2.6', step: '0.05', value: String(cfg.lineHeight), class: 'rd-range', oninput: e => { cfg.lineHeight = +e.target.value; saveCfg(cfg); applyTheme(); e.target.nextSibling.textContent = cfg.lineHeight.toFixed(2); } }),
-          h('span', { class: 'rd-range-v' }, cfg.lineHeight.toFixed(2))),
-        h('div', { class: 'rd-sec' }, h('div', { class: 'rd-sec-t' }, '段间距'),
-          h('input', { type: 'range', min: '0', max: '1.5', step: '0.1', value: String(cfg.paraSpace), class: 'rd-range', oninput: e => { cfg.paraSpace = +e.target.value; saveCfg(cfg); applyTheme(); } }))
-      )
-    );
+          h('button', { type: 'button', class: 'btn ghost sm', onclick: () => { cfg.pdfBright = 1; cfg.pdfContrast = 1; saveCfg(cfg); root.style.setProperty('--rd-pdf-b', '1'); root.style.setProperty('--rd-pdf-c', '1'); renderSettings(); rdToast('已恢复默认'); } }, '恢复默认'),
+          h('div', { class: 'reader-shortcuts' },
+            h('div', { class: 'reading-section-label' }, '快捷键'),
+            h('dl', {},
+              h('dt', {}, '上一页 / 下一页'), h('dd', {}, '← / →、PageUp / PageDown'),
+              h('dt', {}, '目录'), h('dd', {}, 'T'),
+              h('dt', {}, '书签'), h('dd', {}, 'B'),
+              h('dt', {}, '朗读'), h('dd', {}, 'P'),
+              h('dt', {}, '沉浸阅读'), h('dd', {}, 'F'),
+              h('dt', {}, '退出'), h('dd', {}, 'Esc'))),
+          h('button', { type: 'button', class: 'btn ghost sm', style: 'margin-top:12px', onclick: () => { Object.assign(cfg, DEFAULT_CFG); saveCfg(cfg); applyTheme(); renderSettings(); rdToast('已恢复默认设置'); } }, '恢复默认设置')
+        );
+      }
+    }
+
+    sheet.append(h('div', { class: 'section-heading' }, settingsTabsBar, iconBtn(ICONS.close, '关闭设置', () => toggleSheet(false))), sheetBody);
+
+    // ---- 底栏/进度公共辅助 ----
+    function curPageNo() {
+      if (pdfDoc) return pdfPage;
+      if (rendition) { const loc = rendition.currentLocation && rendition.currentLocation(); return loc && loc.start ? Math.round((loc.start.percentage || 0) * 100) : 1; }
+      return 1;
+    }
+    function setPosText(txt) { posEl.textContent = txt || ''; }
+    function refreshChapterInfo() {
+      // 给副标题补上章节 / 剩余屏数提示（对标 nas-reader 的 chapterHint）
+      if ((cfg.chapterInfo || 'screens') === 'off') return;
+      if (activeFormat === 'pdf' && pdfDoc) { subEl.textContent = (b.author ? b.author + ' · ' : '') + '原书第 ' + pdfPage + ' 页'; return; }
+    }
+    function updateFooter(percent, label) {
+      const pct = clamp(Math.round(percent || 0), 0, 100);
+      footerPct.textContent = pct + '%';
+      footerRange.value = String(pct);
+      const bar = immersProg.firstChild;
+      if (bar) bar.style.width = pct + '%';
+      if (label) footerLoc.textContent = label;
+    }
+    function jumpByPageInput() {
+      const n = parseInt(pageInput.value, 10);
+      if (!n || n < 1) { pageInput.value = String(curPageNo()); return; }
+      if (pdfDoc) { pdfPage = clamp(n, 1, pdfDoc.numPages || 1); if (pdfMode === 'scroll') scrollToPdfPage(pdfPage); else renderPdfPage(); pageInput.blur(); return; }
+      if (rendition) {
+        try { const loc = rendition.currentLocation && rendition.currentLocation(); const pct = clamp(n, 1, 100) / 100; const inv = rendition.book && rendition.book.locations; if (inv && inv.length) rendition.display(inv.cfiFromPercentage(pct)); } catch (_) {}
+        pageInput.blur(); return;
+      }
+      if (txtView && txtTotal) {
+        const line = clamp(Math.round((n - 1) / 100 * txtTotal), 0, txtTotal);
+        if (txtGotoLine) txtGotoLine(line);
+        pageInput.blur(); return;
+      }
+    }
+    function seekPercent(pct) {
+      if (pdfDoc) { pdfPage = clamp(Math.round((pct / 100) * (pdfDoc.numPages || 1)) || 1, 1, pdfDoc.numPages || 1); if (pdfMode === 'scroll') scrollToPdfPage(pdfPage); else renderPdfPage(); return; }
+      if (rendition) { try { const inv = rendition.book && rendition.book.locations; if (inv && inv.length) rendition.display(inv.cfiFromPercentage(clamp(pct, 0, 100) / 100)); } catch (_) {} return; }
+      if (txtView) { const max = Math.max(1, body.scrollHeight - body.clientHeight); body.scrollTop = (pct / 100) * max; return; }
+      const max = Math.max(1, body.scrollHeight - body.clientHeight);
+      body.scrollTop = (pct / 100) * max;
+    }
 
     function bumpFont(d) {
       cfg.fontSize = clamp(cfg.fontSize + d, 12, 42);
-      fsVal.textContent = String(cfg.fontSize);
       saveCfg(cfg); applyTheme();
+      scaleVal.textContent = Math.round(cfg.fontSize / 20 * 100) + '%';
+      if (sheet.classList.contains('open')) renderSettings();
       if (pdfDoc) { pdfZoom = 0; renderPdfPage().catch(() => {}); }
     }
     function toggleSheet(show) {
-      sheet.classList.toggle('open', show === undefined ? !sheet.classList.contains('open') : show);
-      if (sheet.classList.contains('open')) toggleDrawer(null);
+      const on = show === undefined ? !sheet.classList.contains('open') : show;
+      sheet.classList.toggle('open', on);
+      if (on) { closeAllDrawers(); renderSettings(); }
+      root.classList.toggle('has-panel', on || document.querySelector('.reader-panel.open'));
     }
-    function toggleAdv(show) { sheet.classList.toggle('rd-adv-open', show); }
+    function closeAllDrawers() {
+      for (const p of [tocPanel, annPanel, aiPanel]) { if (p) p.classList.remove('open'); }
+    }
+    function toggleAdv() {}
 
     // ---------------- 抽屉 ----------------
     function toggleDrawer(panel, show) {
-      for (const p of [tocPanel, annPanel, aiPanel]) {
+      const panels = [tocPanel, annPanel];
+      let any = false;
+      for (const p of panels) {
         if (!p) continue;
         const on = p === panel && (show === undefined ? !p.classList.contains('open') : show);
         p.classList.toggle('open', on);
+        if (on) any = true;
       }
-      body.classList.toggle('drawer-open', !!document.querySelector('.rd-drawer.open'));
-      setTimeout(() => { if (pdfDoc) { relayoutPdf(); } if (rendition) { try { rendition.resize(); } catch (_) {} } }, 260);
+      // AI 面板与导航/笔记互斥（由 toggleDrawer 统一管理，不再单独判定）
+      const aiOpen = panel === aiPanel && (show === undefined ? !aiPanel.classList.contains('open') : show);
+      aiPanel.classList.toggle('open', aiOpen);
+      if (aiOpen) any = true;
+      if (any) { if (panel === tocPanel) { navTab = navTab || 'toc'; renderNavTabs(); renderNavContent(); } if (sheet.classList.contains('open')) toggleSheet(false); }
+      root.classList.toggle('has-panel', any || sheet.classList.contains('open'));
+      setTimeout(() => { if (pdfDoc) relayoutPdf(); if (rendition) { try { rendition.resize(); } catch (_) {} } }, 260);
     }
 
     // ---------------- AI 面板 ----------------
-    const aiPanel = h('aside', { class: 'rd-drawer rd-ai' });
     const aiLog = h('div', { class: 'rd-ai-log' });
     const aiInput = h('textarea', { class: 'rd-ai-input', rows: '2', placeholder: '就这本书提问，例如：这一章想表达什么？' });
     const aiQuota = h('span', { class: 'rd-ai-quota' }, '');
@@ -437,11 +851,11 @@
     let aiEnabled = false;
 
     aiPanel.append(
-      h('div', { class: 'rd-drawer-head' },
-        h('span', {}, '✦ 阅读助手'), aiQuota,
+      h('div', { class: 'section-heading' },
+        h('h2', {}, '✦ 阅读助手'), aiQuota,
         h('div', { class: 'rd-grow' }),
-        h('button', { class: 'rd-x', onclick: () => toggleDrawer(aiPanel, false) }, '✕')),
-      h('div', { style: 'font-size:11px;color:#94a3b8;padding:6px 12px;border-bottom:1px solid rgba(148,163,184,.2)' },
+        iconBtn(ICONS.close, '关闭阅读助手', () => toggleDrawer(aiPanel, false))),
+      h('div', { class: 'rd-ai-tip' },
         '会带上书籍信息、当前章节与段落附近的文字（≤1200 字）；这一页没有可提取的文字时改发当前页面截图，不会上传整本书'),
       aiLog,
       h('div', { class: 'rd-ai-foot' },
@@ -1057,13 +1471,16 @@
           })
         });
         anns.push(r.annotation); refreshAnnBadge(); renderAnnList();
-        bmBtn.textContent = '✓';
-        setTimeout(() => { bmBtn.textContent = '🔖'; }, 1200);
+        const keep = bmBtn.innerHTML;
+        bmBtn.innerHTML = ICONS.check;
+        bmBtn.classList.add('active');
+        setTimeout(() => { bmBtn.innerHTML = keep; bmBtn.classList.remove('active'); }, 1200);
       } catch (e) { alert(e.message); }
     }
 
     function toggleFullscreen() {
       root.classList.toggle('immersive');
+      root.classList.toggle('chrome-visible', root.classList.contains('immersive'));
       if (!root.classList.contains('immersive')) {
         if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
       } else {
@@ -1094,6 +1511,8 @@
         }
       }
       stopTts();
+      try { if (wakeLock) wakeLock.release(); } catch (_) {}
+      wakeLock = null;
       // 1.9.3：destroy 系列各自 try 包住，但**绝不能因为某一项报错就跳过后面的移除**。
       // 之前的 ReferenceError 就发生在 root.remove() 之前，结果外框留在屏幕上、内容已被清空、页面卡死。
       try { if (rendition) rendition.destroy(); } catch (_) {}
@@ -1119,6 +1538,7 @@
       try { document.querySelectorAll('.ppv-hud, .rd-pdfbar, .rd-tts').forEach(n => n.remove()); } catch (_) {}
       document.body.style.overflow = '';
       try { document.removeEventListener('keydown', onKey); } catch (_) {}
+      try { document.removeEventListener('mousedown', onDocDown); } catch (_) {}
       try { window.removeEventListener('resize', onResize); } catch (_) {}
       // 主动关闭（不是按返回触发的）时，把刚才压的那条历史记录弹掉，
       // 否则遥控器再按返回会「原地不动」看着像失灵。
@@ -1135,9 +1555,13 @@
     liveClose = close;
 
     function onKey(e) {
-      if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
       const k = e.key;
-      if (k === 'Escape') { close(); return; }
+      if (k === 'Escape') {
+        if (tocPanel.classList.contains('open') || annPanel.classList.contains('open') || aiPanel.classList.contains('open')) { try { e.preventDefault(); } catch (_) {} return toggleDrawer(null, false); }
+        if (sheet.classList.contains('open')) return toggleSheet(false);
+        close(); return;
+      }
+      if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
       if (k === 't' || k === 'T') return toggleDrawer(tocPanel);
       if (k === 'b' || k === 'B') return addBookmark();
       if (k === 'f' || k === 'F') return toggleFullscreen();
@@ -1158,12 +1582,23 @@
     function nextPage() {
       setImmersiveHint();
       if (rendition) return rendition.next();
-      if (pdfDoc) { if (pdfMode === 'single' && pdfPage < pdfDoc.numPages) { pdfPage++; renderPdfPage(); } return; }
+      if (pdfDoc) {
+        if (pdfMode === 'single' && pdfPage < pdfDoc.numPages) { pdfPage++; renderPdfPage(); }
+        else if (pdfMode === 'scroll' && pdfPage < pdfDoc.numPages) { pdfPage = Math.min(pdfDoc.numPages, pdfPage + 1); scrollToPdfPage(pdfPage); }
+        else if (pdfMode === 'spread' && pdfPage + 1 < pdfDoc.numPages) { pdfPage = Math.min(pdfDoc.numPages, pdfPage + 2); renderPdfPage(); }
+        return;
+      }
+      if (pptViewer && pptViewer.goTo) { try { pptViewer.goTo(Math.min((pptViewer.pages || 1) - 1, (curLoc.page || 1))); } catch (_) {} }
       body.scrollTop = body.scrollTop + body.clientHeight * 0.9;
     }
     function prevPage() {
       if (rendition) return rendition.prev();
-      if (pdfDoc) { if (pdfMode === 'single' && pdfPage > 1) { pdfPage--; renderPdfPage(); } return; }
+      if (pdfDoc) {
+        if (pdfMode === 'single' && pdfPage > 1) { pdfPage--; renderPdfPage(); }
+        else if (pdfMode === 'scroll' && pdfPage > 1) { pdfPage = Math.max(1, pdfPage - 1); scrollToPdfPage(pdfPage); }
+        else if (pdfMode === 'spread' && pdfPage > 1) { pdfPage = Math.max(1, pdfPage - 2); renderPdfPage(); }
+        return;
+      }
       body.scrollTop = body.scrollTop - body.clientHeight * 0.9;
     }
     function setImmersiveHint() { /* 预留：翻页时的沉浸提示 */ }
@@ -1175,6 +1610,7 @@
         if (closed) return;
         if (rendition) { try { rendition.resize(); } catch (_) {} }
         if (pdfDoc) relayoutPdf();
+        syncChromeSpace();
         mobiFrames.forEach(f => { try { f.style.height = (f.contentDocument.documentElement.scrollHeight + 8) + 'px'; } catch (_) {} });
       }, 220);
     }
@@ -1215,7 +1651,7 @@
         }
         // 正文区再兜一层：父级有了确定高度后 flex:1 一般就够，这里只在它仍近于 0 时动
         if (body.getBoundingClientRect().height < 80) {
-          body.style.height = Math.max(120, vh - (bar.offsetHeight || 46)) + 'px';
+          body.style.height = Math.max(120, vh - (header.offsetHeight || 56) - (footer.offsetHeight || 70)) + 'px';
         }
       };
       fit();
@@ -1263,10 +1699,64 @@
     window.addEventListener('popstate', onPopState);
 
     // ================= 渲染各格式 =================
-    root.append(bar, body, tocPanel, annPanel, aiPanel, sheet, selBar, ttsBar);
+    root.append(header, scaleBar, body, footer, tocPanel, annPanel, aiPanel, sheet, selBar, ttsBar, restoreBtn, immersProg);
     document.body.append(root);
     opening = false;   // 已经挂上屏幕，后续允许换书再开（open 会先收掉这一层）
-    // 1.9.0：TV 端打开就进沉浸全屏（电视上没人手动点全屏按钮），按「↑」可以叫出顶栏
+
+    // ---- 底栏组装 ----
+    prevPageBtn.append(document.createRange ? (() => { const d = document.createElement('span'); d.innerHTML = ICONS.prev; return d.firstChild; })() : '');
+    nextPageBtn.innerHTML = '';
+    nextPageBtn.append((() => { const d = document.createElement('span'); d.innerHTML = ICONS.next; return d.firstChild; })());
+    footer.append(
+      h('div', { class: 'reader-progress-row' }, footerLoc, footerRange, footerPct),
+      h('div', { class: 'reader-footer-row' },
+        h('span', { class: 'reader-tap-hint' }, '点击两侧或左右滑动翻页'),
+        h('div', { class: 'reader-pagination' },
+          prevPageBtn,
+          h('form', { class: 'page-jump', onsubmit: e => { e.preventDefault(); jumpByPageInput(); } }, pageInput, pageTotal, h('button', { type: 'submit', class: 'icon-button page-jump-submit', title: '跳转', 'aria-label': '跳转' }, '→')),
+          nextPageBtn),
+        syncEl));
+    prevPageBtn.addEventListener('click', () => prevPage());
+    nextPageBtn.addEventListener('click', () => nextPage());
+    pageInput.addEventListener('focus', () => pageInput.select());
+    pageInput.addEventListener('keydown', e => { if (e.key === 'Escape') { e.stopPropagation(); pageInput.value = String(curPageNo()); pageInput.blur(); } });
+    footerRange.addEventListener('change', () => seekPercent(+footerRange.value));
+    footerRange.addEventListener('input', () => { footerPct.textContent = Math.round(+footerRange.value) + '%'; });
+
+    // ---- 格式标签与副标题 ----
+    const FORMAT_LABEL = { epub: 'EPUB', pdf: 'PDF', text: 'TXT/DOC', mobi: 'MOBI', cbz: 'CBZ', 'ppt-convert': (data.ext || 'ppt').toUpperCase(), download: (data.ext || '').toUpperCase() };
+    fmtEl.textContent = FORMAT_LABEL[activeFormat] || (data.ext || '').toUpperCase();
+    titleEl.textContent = data.title;
+    subEl.textContent = b.author || '';
+
+    renderNavTabs();
+    renderNavContent();
+
+    // ---- 键盘/点击翻页与沉浸交互 ----
+    // 沉浸阅读：点中间显示工具栏；再点中间收起；点两侧翻页
+    const INTERACTIVE_SEL = 'button,input,select,textarea,a,label,.ppv-hud,.rd-pdfbar,.reader-panel,.reader-header,.reader-footer,.reader-scale-bar';
+    root.addEventListener('click', e => {
+      if (!root.classList.contains('immersive')) return;
+      if (e.target.closest(INTERACTIVE_SEL)) return;
+      if (window.getSelection && String(window.getSelection()).trim()) return;
+      const r = body.getBoundingClientRect();
+      const x = (e.clientX - r.left) / Math.max(1, r.width);
+      const side = cfg.tapToTurn !== false && (x < 0.22 || x > 0.78);
+      if (!side) root.classList.toggle('chrome-visible');
+      else if (root.classList.contains('chrome-visible') === false) { /* 翻页见下 */ }
+    }, true);
+    // 左侧/右侧点击翻页（非沉浸时也支持；不干扰选区与控件）
+    body.addEventListener('click', e => {
+      if (cfg.tapToTurn === false) return;
+      if (window.getSelection && String(window.getSelection()).trim()) return;
+      if (e.target.closest('button,input,select,textarea,a,label,.ppv-hud,.rd-pdfbar,.reader-panel')) return;
+      const r = body.getBoundingClientRect();
+      const x = (e.clientX - r.left) / Math.max(1, r.width);
+      if (x < 0.28) prevPage();
+      else if (x > 0.72) nextPage();
+    });
+
+    // ---- 1.9.0：TV 端打开就进沉浸全屏（按「↑」可以叫出顶栏） ----
     if (window.__FNB_TV__) {
       root.classList.add('immersive');
       try {
@@ -1276,12 +1766,22 @@
         }
       } catch (_) {}
     }
+    // 面板定位用：顶栏/缩放条/底栏实际高度
+    function syncChromeSpace() {
+      try {
+        const top = (header.offsetHeight || 0) + (scaleBar.offsetHeight || 0);
+        const bottom = footer.offsetHeight || 0;
+        root.style.setProperty('--rd-top-space', top + 'px');
+        root.style.setProperty('--rd-bottom-space', bottom + 'px');
+      } catch (_) {}
+    }
+    syncChromeSpace();
+    requestAnimationFrame(syncChromeSpace);
+    setTimeout(syncChromeSpace, 200);
     ensureViewport();
     applyTheme();
-    renderBg();
-    renderToc();
-    refreshAnnBadge();
-    renderAnnList();
+    scaleVal.textContent = Math.round(cfg.fontSize / 20 * 100) + '%';
+    scaleReset.addEventListener('click', () => { cfg.fontSize = DEFAULT_CFG.fontSize; cfg.lineHeight = DEFAULT_CFG.lineHeight; cfg.paraSpace = DEFAULT_CFG.paraSpace; saveCfg(cfg); applyTheme(); scaleVal.textContent = Math.round(cfg.fontSize / 20 * 100) + '%'; if (sheet.classList.contains('open')) renderSettings(); if (pdfDoc) { pdfZoom = 0; renderPdfPage().catch(() => {}); } });
     // 管理员关闭 TTS 时不显示朗读入口
     const ttsOff = state.site && state.site.tts && state.site.tts.enabled === false;
     if (ttsOff) { ttsBtn.style.display = 'none'; }
@@ -1292,25 +1792,22 @@
       if (!aiEnabled) aiBtn.classList.add('off');
     }).catch(() => { aiBtn.classList.add('off'); });
 
-    tocBtn.addEventListener('click', () => toggleDrawer(tocPanel));
-    noteBtn.addEventListener('click', () => { renderAnnList(); toggleDrawer(annPanel); });
-    aiBtn.addEventListener('click', () => {
+    function toggleAi() {
       toggleDrawer(aiPanel);
       if (!aiLog.childElementCount) {
         aiSay('sys', aiEnabled
           ? '只就当前这本书回答：情节、概念、写作手法与段落翻译。无关问题或过于复杂的请求会被拒绝，且不消耗每日额度。'
           : '管理员尚未开启 AI 功能。开启后即可结合本书上下文答疑与翻译。');
       }
-    });
-    setBtn.addEventListener('click', () => toggleSheet());
-    bmBtn.addEventListener('click', addBookmark);
-    ttsBtn.addEventListener('click', () => { if (ttsState.active) stopTts(); else startTts(); });
-    fullBtn.addEventListener('click', toggleFullscreen);
-    exitBtn.addEventListener('click', close);
-
-    body.addEventListener('click', e => {
-      if (sheet.classList.contains('open') && !sheet.contains(e.target) && e.target !== setBtn) toggleSheet(false);
-    });
+    }
+    // 点击面板外收起设置/抽屉
+    function onDocDown(e) {
+      if (closed) return;
+      if (root.contains(e.target) && e.target.closest('.reader-header,.reader-panel,.rd-drawer')) return;
+      if (sheet.classList.contains('open')) toggleSheet(false);
+      if (tocPanel.classList.contains('open') || annPanel.classList.contains('open') || aiPanel.classList.contains('open')) toggleDrawer(null, false);
+    }
+    document.addEventListener('mousedown', onDocDown);
 
     // ---------- EPUB ----------
     let currentCfi = prev.cfi || null;
@@ -1330,6 +1827,41 @@
       // 书内所有指向外部网站的链接一律拦截（只允许书内章节跳转）
       try { rendition.hooks.content.register(contents => guardExternalLinks(contents.document)); } catch (_) {}
       rendition.on('rendered', (section, vw) => { try { guardExternalLinks(vw && vw.document); } catch (_) {} });
+      // epub.js 的 continuous scrolled 管理器自己管理滚动，容器必须有确定高度且不能由外层再包一层滚动
+      try { view.style.height = '100%'; } catch (_) {}
+      // 防御：epub.js 内部（continuous manager 的 next/prev/append）偶尔会用 -1 之类非法目标调用 display()，
+      // spine.get(-1) 为空 → 未捕获的 "No Section Found" 拒绝。这里拦截非法目标，并给拒绝挂空 catch 防止冒泡成 pageerror。
+      try {
+        const rawDisplay = rendition.display.bind(rendition);
+        rendition.display = function (target) {
+          if (typeof target === 'number' && !(target >= 0 && target <= 1)) return Promise.resolve();
+          if (target !== undefined && target !== null && typeof target !== 'string' && typeof target !== 'object') return Promise.resolve();
+          const p = rawDisplay(target);
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+          return p;
+        };
+      } catch (_) {}
+      // 显示阶段（chapters 渲染/替换/销毁）epub.js 的 QoS 队列里仍可能冒出 "No Section Found"，
+      // 这里统一兜底，避免未处理的 Promise 拒绝变成 pageerror 打断阅读。
+      try {
+        const rawDispErr = rendition._display && rendition._display.bind(rendition);
+        if (rawDispErr) rendition._display = function (target) {
+          if (typeof target === 'number' && !(target >= 0 && target <= 1)) return Promise.resolve();
+          const p = rawDispErr(target);
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+          return p;
+        };
+      } catch (_) {}
+      // 兜底：如果 epub.js 的 Promise 拒绝已经逃逸到 window，静默这一条已知错误，不影响其它报错
+      try {
+        if (!window.__rdSecHandler) {
+          window.__rdSecHandler = (ev) => {
+            const msg = String((ev && ev.reason && ev.reason.message) || (ev && ev.message) || '');
+            if (msg.indexOf('No Section Found') >= 0) { try { ev.preventDefault(); } catch (_) {} }
+          };
+          window.addEventListener('unhandledrejection', window.__rdSecHandler);
+        }
+      } catch (_) {}
       try {
         await rendition.display(currentCfi || undefined);
       } catch (e) {
@@ -1341,8 +1873,27 @@
 
       rendition.on('relocated', loc => {
         if (!loc || !loc.start) return;
-        const pct = Math.round((loc.start.percentage || 0) * 100);
+        let pct = Math.round((loc.start.percentage || 0) * 100);
+        // 未生成 locations 时 percentage 恒 0：先按书内滚动位置/章节序号估一个可用值，locations 就绪后自动改用精确值
+        try {
+          const inv = book && book.locations;
+          if (!(inv && typeof inv.length === 'function' && inv.length())) {
+            let est = null;
+            const cont = view.querySelector('.epub-container');
+            if (cont && cont.scrollHeight > cont.clientHeight + 4) {
+              est = clamp(cont.scrollTop / (cont.scrollHeight - cont.clientHeight), 0, 1);
+            } else if (loc.start.displayed && loc.start.displayed.total > 1) {
+              const total = (book && book.spine && book.spine.length) || 1;
+              const idx = loc.start.index || 0;
+              const frac = clamp(((loc.start.displayed.page || 1) - 1) / loc.start.displayed.total, 0, 1);
+              est = (idx + frac) / total;
+            }
+            if (est != null) pct = Math.round(est * 100);
+          }
+        } catch (_) {}
         posEl.textContent = pct + '%';
+        updateFooter(pct, data.title);
+        pageTotal.textContent = ' / 100';
         currentCfi = loc.start.cfi;
         saveProgress({ cfi: loc.start.cfi, pct });
         highlightToc(loc.start.href);
@@ -1353,6 +1904,30 @@
         if (!text.trim()) return;
         showSel(text.trim().slice(0, 400), { cfi: cfiRange });
       });
+      // 后台生成 locations（全文位置表），让进度百分比/进度条拖动/页码直达对 EPUB 生效。
+      // 不阻塞首屏；生成完用当前 CFI 刷新一次进度显示。书很大时可能耗时数秒，失败也不影响阅读。
+      try {
+        const inv = book && book.locations;
+        if (inv && typeof inv.generate === 'function') {
+          inv.generate(1600).then(() => {
+            try {
+              if (!rendition) return;
+              const renderLoc = () => {
+                const loc = rendition.currentLocation && rendition.currentLocation();
+                if (!loc || !loc.start || !loc.start.cfi) return;
+                const p = inv.percentageFromCfi(loc.start.cfi);
+                if (p == null) return;
+                const pct = Math.round(p * 100);
+                posEl.textContent = pct + '%';
+                updateFooter(pct, data.title);
+              };
+              renderLoc();
+              // 生成完后 epub.js 会在下一次 moved 事件重新上报精确 percentage；主动触发一次位置刷新
+              try { rendition.emit && rendition.emit('relocated', rendition.currentLocation()); } catch (_) {}
+            } catch (_) {}
+          }).catch(() => {});
+        }
+      } catch (_) {}
       // 移动端滑动翻页
       attachSwipe(view);
     }
@@ -1372,8 +1947,7 @@
       const idx = toc.findIndex(t => t.href && String(t.href).split('#')[0] === clean);
       if (idx >= 0 && items[idx]) {
         items[idx].classList.add('on');
-        const panel = tocList.parentElement;
-        if (panel && panel.classList.contains('open')) items[idx].scrollIntoView({ block: 'center' });
+        if (tocPanel.classList.contains('open')) items[idx].scrollIntoView({ block: 'center' });
       }
     }
 
@@ -1468,6 +2042,10 @@
       const shown = pdfSpread && pdfPage < pdfDoc.numPages ? `${pdfPage}-${pdfPage + 1}` : String(pdfPage);
       pdfCtrl.querySelector('.pg-no').textContent = `${shown} / ${pdfDoc.numPages}`;
       posEl.textContent = `${shown}/${pdfDoc.numPages}`;
+      footerLoc.textContent = '原书第 ' + pdfPage + ' 页';
+      pageTotal.textContent = ' / ' + pdfDoc.numPages;
+      pageInput.value = String(pdfPage);
+      updateFooter(pdfPage / pdfDoc.numPages * 100, '原书第 ' + pdfPage + ' 页');
       saveProgress({ page: pdfPage, pages: pdfDoc.numPages, pct: Math.round(pdfPage / pdfDoc.numPages * 100), zoom: pdfZoom });
     }
 
@@ -1534,6 +2112,9 @@
             pdfPage = p;
             pdfCtrl.querySelector('.pg-no').textContent = `${p} / ${pdfDoc.numPages}`;
             posEl.textContent = `${p}/${pdfDoc.numPages}`;
+            pageTotal.textContent = ' / ' + pdfDoc.numPages;
+            pageInput.value = String(p);
+            updateFooter(p / pdfDoc.numPages * 100, '原书第 ' + p + ' 页');
             saveProgress({ page: p, pages: pdfDoc.numPages, pct: Math.round(p / pdfDoc.numPages * 100) });
           }
         }
@@ -1638,11 +2219,12 @@
       pdfCtrl.classList.add('show');
       // 顶栏再放一组（手机在不便点底部浮动条时也能切换）
       const topZoom = h('div', { class: 'rd-topzoom' }, g2.zOut, g2.fitW, g2.zIn, g2.pct, g2.fitP, g2.spr);
-      bar.insertBefore(topZoom, posEl.nextSibling);
+      header.insertBefore(topZoom, actionNav);
 
       pdfMode = 'scroll'; pdfFit = 'width'; pdfSpread = false;
       syncPdf();
       posEl.textContent = `${pdfPage}/${pdfDoc.numPages}`;
+      pageTotal.textContent = ' / ' + pdfDoc.numPages;
       // pdf.js 自带大纲 → 目录
       try {
         const outline = await pdfDoc.getOutline();
@@ -1819,6 +2401,7 @@
           const first = firstVisible();
           const pct = txtTotal ? Math.round((first / txtTotal) * 100) : 0;
           saveProgress({ line: first, pct, pos: Math.round(st) });
+          updateFooter(pct, hint.textContent);
         }
       }, { passive: true });
 
@@ -1914,6 +2497,7 @@
       });
       if (prev.pos) body.scrollTop = prev.pos;
       posEl.textContent = 'MOBI';
+      updateFooter(0, '正文');
     }
 
     // ---------- CBZ ----------
@@ -1922,7 +2506,7 @@
       body.append(view);
       for (let i = 0; i < data.pages; i++) view.append(h('img', { src: `/api/books/${b.id}/cbz/${i}${tokenQ()}`, loading: 'lazy' }));
       if (prev.pos) body.scrollTop = prev.pos;
-      body.addEventListener('scroll', () => saveProgress({ pos: Math.round(body.scrollTop), pct: Math.round(body.scrollTop / Math.max(1, body.scrollHeight - body.clientHeight) * 100) }));
+      body.addEventListener('scroll', () => { const p = Math.round(body.scrollTop / Math.max(1, body.scrollHeight - body.clientHeight) * 100); saveProgress({ pos: Math.round(body.scrollTop), pct: p }); updateFooter(p, '漫画 / 图片'); });
     }
 
     // ---------- PPT：逐页栅格化 → 图片 PDF ----------
@@ -2106,6 +2690,7 @@
           extraActions: data.imagePdfUrl ? [{ label: 'PDF 版', onClick: openImagePdf }] : [],
           onPage: (i, n) => {
             posEl.textContent = `${i + 1}/${n}`;
+            updateFooter((i + 1) / n * 100, '第 ' + (i + 1) + ' 页 / ' + n);
             saveProgress({ page: i + 1, pages: n, pct: Math.round((i + 1) / n * 100) });
           },
           onPdfSaved: async r => {
@@ -2207,15 +2792,18 @@
     function attachSwipe(el) {
       let sx = 0, sy = 0, st = 0;
       el.addEventListener('touchstart', e => {
+        if (cfg.swipeToTurn === false) return;
         if (e.touches.length !== 1) return;
         sx = e.touches[0].clientX; sy = e.touches[0].clientY; st = Date.now();
       }, { passive: true });
       el.addEventListener('touchend', e => {
+        if (cfg.swipeToTurn === false) return;
         const t = e.changedTouches[0];
         if (!t) return;
         const dx = t.clientX - sx, dy = t.clientY - sy;
         if (Date.now() - st > 700) return;
         if (Math.abs(dx) < 55 || Math.abs(dx) < Math.abs(dy)) return;
+        if (window.getSelection && String(window.getSelection()).trim()) return;
         if (dx < 0) nextPage(); else prevPage();
       }, { passive: true });
     }

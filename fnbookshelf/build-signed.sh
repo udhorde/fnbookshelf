@@ -118,7 +118,13 @@ _targets() {
     -print0 2>/dev/null
 }
 _hit=$(mktemp)
-_targets | xargs -0 -r grep -lZ "飞牛书屋" 2>/dev/null | tr '\0' '\n' > "$_hit"
+_pat="飞牛书屋"
+# 注意：不能用 `| xargs grep` —— 某些 shell 环境变量体积超过 xargs 的 exec 上限时，
+# xargs 会静默失败（报 environment is too large for exec），导致一个文件都没改却「复查通过」。
+while IFS= read -r -d '' _f; do
+  [ -f "$_f" ] || continue
+  if grep -q "$_pat" "$_f" 2>/dev/null; then printf '%s\n' "$_f" >> "$_hit"; fi
+done < <(_targets)
 _n=$(wc -l < "$_hit" 2>/dev/null | tr -d ' ')
 [ -n "$_n" ] || _n=0
 if [ "$_n" -gt 0 ]; then
@@ -131,7 +137,11 @@ if [ "$_n" -gt 0 ]; then
 fi
 rm -f "$_hit" 2>/dev/null
 # 复查：文本类文件里不允许再出现旧名（appname=fnbookshelf 不受影响）
-_left=$(_targets | xargs -0 -r grep -l "飞牛书屋" 2>/dev/null | wc -l)
+_left=0
+while IFS= read -r -d '' _f; do
+  [ -f "$_f" ] || continue
+  if grep -q "$_pat" "$_f" 2>/dev/null; then _left=$((_left + 1)); fi
+done < <(_targets)
 [ "$_left" -eq 0 ] || { echo "  错误：仍有 ${_left} 个文件残留旧名" >&2; exit 1; }
 echo "  复查通过：暂存目录内无「飞牛书屋」残留"
 

@@ -1,5 +1,5 @@
 /* 飞牛书屋阅读器 1.9.13
-   界面与交互参照 nas-reader（.reader-refined 设计体系）重做；
+   界面与交互整体重做（.reader-refined 全新设计体系）；
    保留本项目自身能力：EPUB / PDF / MOBI / TXT / CBZ / PPTX(浏览器内直接渲染)、
    书内 AI 阅读助手、TTS 朗读、书签高亮笔记。不包含任何 OCR 入口。
 */
@@ -33,14 +33,14 @@
     { id: 'sans', name: '黑体 / 无衬线', css: '"PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif' },
     { id: 'kai', name: '楷体', css: '"Kaiti SC", KaiTi, STKaiti, serif' }
   ];
-  // 参照 nas-reader：浅色 / 暖纸 / 夜间 / 跟随阅读背景 四套书页背景
+  // 四套书页背景：浅色 / 暖纸 / 夜间 / 跟随阅读背景
   const THEME_MODES = [
     { id: 'light', name: '浅色', preset: 'paper' },
     { id: 'warm', name: '暖纸', preset: 'cream' },
     { id: 'dark', name: '夜间', preset: 'ink' },
     { id: 'system', name: '系统', preset: '' }
   ];
-  // 排版预设（数值与 nas-reader ReaderTypography 一致）
+  // 排版预设
   const TYPE_PRESETS = [
     { id: 'novel', name: '小说', cfg: { font: 'serif', fontSize: 21, lineHeight: 1.9, margin: 24, letterSpacing: 0.02, paraSpace: 0.8, fontWeight: 400 } },
     { id: 'biz', name: '经管', cfg: { font: 'serif', fontSize: 20, lineHeight: 1.75, margin: 28, letterSpacing: 0.012, paraSpace: 1, fontWeight: 400 } },
@@ -418,7 +418,7 @@
       }
     }
 
-    // ---- 书内搜索（对标 nas-reader 的「搜索」页签） ----
+    // ---- 书内搜索（「搜索」页签） ----
     function renderSearch() {
       searchStatus.innerHTML = '';
       searchResults.innerHTML = '';
@@ -620,7 +620,7 @@
       setTimeout(() => URL.revokeObjectURL(a.href), 3000);
     }
 
-    // ---------------- 设置面板（对标 nas-reader：常用 / 版式 / 更多 三页签） ----------------
+    // ---------------- 设置面板（常用 / 版式 / 更多 三页签） ----------------
     const sheet = h('aside', { class: 'reader-panel settings-panel', 'aria-label': '排版与背景' });
     let settingsTab = 'common';
     const sheetBody = h('div', { class: 'settings-body' });
@@ -771,7 +771,7 @@
     }
     function setPosText(txt) { posEl.textContent = txt || ''; }
     function refreshChapterInfo() {
-      // 给副标题补上章节 / 剩余屏数提示（对标 nas-reader 的 chapterHint）
+      // 给副标题补上章节 / 剩余屏数提示
       if ((cfg.chapterInfo || 'screens') === 'off') return;
       if (activeFormat === 'pdf' && pdfDoc) { subEl.textContent = (b.author ? b.author + ' · ' : '') + '原书第 ' + pdfPage + ' 页'; return; }
     }

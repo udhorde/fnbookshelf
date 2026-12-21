@@ -1,10 +1,10 @@
 /* ===================== 飞牛书屋 阅读器 1.9.13 =====================
-   界面与版式参照 nas-reader（.reader-refined 设计体系：浅色/暖纸/夜间三套配色、
+   界面与版式整体重做（.reader-refined 全新设计体系：浅色/暖纸/夜间三套配色、
    书页纸张、顶栏书眉、底栏进度与页码跳转、设置面板三页签、导航四页签），
    保留本项目：EPUB / PDF / MOBI / TXT / CBZ / PPT 浏览器内直接渲染、AI 阅读助手、
-   朗读、书签高亮笔记。无 OCR 相关入口。 */
+   朗读、书签高亮笔记。 */
 
-/* ---------- 设计变量（对标 nas-reader .reader-refined） ---------- */
+/* ---------- 设计变量（.reader-refined） ---------- */
 .reader-refined {
   --reader-canvas: #eef0f3; --reader-ui: #fff; --reader-ink: #263140; --reader-muted: #5c697a;
   --reader-line: #dfe4eb; --reader-accent: #2458d3; --reader-selected: #edf2fd; --reader-on-accent: #fff;
@@ -426,7 +426,7 @@
 /* ===== PDF 亮度 / 对比度（只作用于页面图，不影响界面） ===== */
 .reader-body .rd-page, .rd-pdf-row canvas, .rd-pdf-row img, .rd-pdf-slot canvas, .rd-pdf-slot img { filter: brightness(var(--rd-pdf-b, 1)) contrast(var(--rd-pdf-c, 1)); }
 
-/* ---------- 响应式（对标 nas-reader 断点 1100 / 760 / 430） ---------- */
+/* ---------- 响应式（断点 1100 / 760 / 430） ---------- */
 @media (max-width: 1100px) {
   .reader-header { padding-inline: 12px; gap: 6px; }
   .rd-topzoom { display: none; }

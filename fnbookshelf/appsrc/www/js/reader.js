@@ -1,4 +1,4 @@
-/* 飞牛书屋阅读器 1.9.13
+/* 飞牛书屋阅读器 1.9.14
    界面与交互整体重做（.reader-refined 全新设计体系）；
    保留本项目自身能力：EPUB / PDF / MOBI / TXT / CBZ / PPTX(浏览器内直接渲染)、
    书内 AI 阅读助手、TTS 朗读、书签高亮笔记。不包含任何 OCR 入口。
@@ -164,9 +164,22 @@
     let mobiFrames = [], mobiSections = [], mobiLoaded = 0;
     let toc = Array.isArray(data.toc) ? data.toc.slice() : [];
     let txtView = null, txtParas = [], txtBase = 0, txtTotal = 0, txtGotoLine = null;
+    let pptViewer = null;   // PPT 查看器实例（1.9.14：提前声明，applyTheme/refreshChapterInfo 可能早于 PPT 初始化调用）
     // 1.9.3：页面级 __fnbBack 的备份，必须与 close() 同作用域（open() 里赋值、close() 里还原）
     let prevFnbBack = null;
     let activeFormat = String(data.type || '');
+    // 1.9.14：按格式声明能力边界——只显示真正生效的设置项/按钮
+    //   text=字号/行距等文字排版；layout=版式页签；paper=书页外观；texture=底纹；tone=PDF 亮度对比度；scale=文字缩放条；theme=背景与配色；tts=朗读
+    const CAP = (() => {
+      const base = { text: false, layout: false, paper: false, texture: false, tone: false, scale: false, theme: false, tts: true };
+      if (activeFormat === 'epub') return Object.assign(base, { text: true, layout: true, texture: true, scale: true, theme: true });
+      if (activeFormat === 'pdf') return Object.assign(base, { texture: true, tone: true, theme: true });
+      if (activeFormat === 'text') return Object.assign(base, { text: true, layout: true, paper: true, scale: true, theme: true });
+      if (activeFormat === 'mobi') return Object.assign(base, { text: true, layout: true, texture: true, scale: true, theme: true });
+      if (activeFormat === 'cbz') return Object.assign(base, { texture: true, theme: true, tts: false });
+      if (activeFormat === 'ppt-convert') return Object.assign(base, { tts: false });
+      return Object.assign(base, { tts: false });
+    })();
     let wakeLock = null;
     let searchHits = [], searchIdx = -1, searchQuery = '';
 
@@ -177,11 +190,72 @@
     try { anns = (await api(`/books/${b.id}/annotations`)).annotations || []; } catch (_) { anns = []; }
 
     // ---------------- 主题 ----------------
-    function applyTheme() {
+    // 1.9.14：统一按「模式解析后的有效配色」取色（以前 PDF/MOBI 直接用 cfg.theme，夜间/暖纸/系统模式下颜色不对）
+    function effPalette() {
       const mode = resolveThemeMode(cfg);
-      // 背景模式决定书页底色：夜间 → 墨黑，暖纸 → 米黄，浅色 → 当前色板（暗色系自动回落纸白）
       const effTheme = mode === 'dark' ? 'ink' : mode === 'warm' ? 'cream' : (isDarkBg(cfg.theme) || cfg.theme === 'cream' || cfg.theme === 'sand' ? 'paper' : cfg.theme);
-      const p = presetOf(effTheme);
+      return { mode, effTheme, p: presetOf(effTheme) };
+    }
+    // EPUB 的附加排版（段距/页边距/阅读宽度）由 epub.js themes.default.rules 注入，这里只做覆盖项
+    function applyRenditionStyle() {
+      if (!rendition) return;
+      const p = effPalette().p;
+      const fs = clamp(Number(cfg.fontSize) || 19, 12, 42) + 'px';
+      const lh = String(clamp(Number(cfg.lineHeight) || 1.9, 1.3, 2.4));
+      const ls = (cfg.letterSpacing == null ? 0.012 : cfg.letterSpacing) + 'em';
+      const fw = String(cfg.fontWeight || 400);
+      const fontCss = (FONTS.find(f => f.id === cfg.font) || FONTS[0]).css;
+      try {
+        rendition.themes.override('color', p.fg);
+        rendition.themes.override('background', 'transparent');
+        rendition.themes.fontSize(fs);
+        rendition.themes.override('line-height', lh);
+        rendition.themes.font(fontCss);
+        rendition.themes.override('font-weight', fw);
+        rendition.themes.override('letter-spacing', ls);
+        // 1.9.14：EPUB 段距 / 页边距 / 阅读宽度（以前对 EPUB 完全不生效）。
+        // 用有序的对象规则写入默认主题：epub.js 只注入一次样式表，新章节自动带上。
+        const m = clamp(Number(cfg.margin == null ? 36 : cfg.margin), 0, 120);
+        const para = (Number(cfg.paraSpace == null ? 0.6 : cfg.paraSpace) * 1.4).toFixed(2) + 'em';
+        const w = TEXT_WIDTHS.find(x => x.id === String(cfg.textWidth || 'auto')) || TEXT_WIDTHS[0];
+        const maxW = w.id === 'fill' ? null : Math.max(360, w.px - m * 2) + 'px';
+        const rules = {
+          'html, body': { background: 'transparent !important' },
+          'body': {
+            'font-family': fontCss + ' !important', 'font-size': fs + ' !important',
+            'line-height': lh + ' !important', 'font-weight': fw + ' !important',
+            'letter-spacing': ls + ' !important', 'color': p.fg + ' !important',
+            'padding-left': m + 'px !important', 'padding-right': m + 'px !important', 'box-sizing': 'border-box !important',
+          },
+          'body p': { 'margin-top': '0em !important', 'margin-bottom': para + ' !important' },
+          'body blockquote, body li, body dd, body dt': { 'margin-bottom': para + ' !important' },
+        };
+        if (maxW) {
+          rules['body > *'] = { 'max-width': maxW + ' !important', 'margin-left': 'auto !important', 'margin-right': 'auto !important' };
+          rules['body > div, body > section'] = { 'max-width': maxW + ' !important', 'margin-left': 'auto !important', 'margin-right': 'auto !important' };
+        }
+        const def = rendition.themes && rendition.themes._themes && rendition.themes._themes.default;
+        if (def) def.rules = rules;
+        // 已渲染章节：直接补写一个可重复更新的 <style>，并把旧的内联覆盖清干净
+        for (const c of (rendition.getContents() || [])) {
+          const doc = c && c.document;
+          if (!doc || !doc.head) continue;
+          let st = doc.getElementById('rd-epub-style');
+          if (!st) { st = doc.createElement('style'); st.id = 'rd-epub-style'; doc.head.append(st); }
+          st.textContent = serializeRules(rules);
+        }
+      } catch (_) {}
+    }
+    function serializeRules(rules) {
+      let out = '';
+      for (const sel of Object.keys(rules)) {
+        const decl = Object.keys(rules[sel]).map(k => `${k}: ${rules[sel][k]};`).join(' ');
+        out += `${sel} { ${decl} }\n`;
+      }
+      return out;
+    }
+    function applyTheme() {
+      const { mode, effTheme, p } = effPalette();
       root.dataset.theme = cfg.theme;
       root.dataset.effTheme = effTheme;
       root.dataset.themeMode = mode;
@@ -210,23 +284,16 @@
       // 1.9.0：PDF/扫描版的亮度与对比度（老扫描件的底色发灰、字发虚，调一下能舒服很多）
       root.style.setProperty('--rd-pdf-b', String(cfg.pdfBright ?? 1));
       root.style.setProperty('--rd-pdf-c', String(cfg.pdfContrast ?? 1));
-      root.style.setProperty('--rd-surface', isDarkBg(cfg.theme) ? 'rgba(28,30,34,.96)' : 'rgba(255,255,255,.97)');
-      root.style.setProperty('--rd-line', isDarkBg(cfg.theme) ? 'rgba(255,255,255,.14)' : 'rgba(0,0,0,.1)');
-      root.style.setProperty('--rd-muted', isDarkBg(cfg.theme) ? 'rgba(255,255,255,.55)' : 'rgba(0,0,0,.5)');
-      if (rendition) {
-        try {
-          rendition.themes.override('color', p.fg);
-          rendition.themes.override('background', 'transparent');
-          rendition.themes.fontSize(cfg.fontSize + 'px');
-          rendition.themes.override('line-height', String(cfg.lineHeight));
-          rendition.themes.font((FONTS.find(f => f.id === cfg.font) || FONTS[0]).css);
-          rendition.themes.override('font-weight', String(cfg.fontWeight || 400));
-          rendition.themes.override('letter-spacing', (cfg.letterSpacing == null ? 0.012 : cfg.letterSpacing) + 'em');
-        } catch (_) {}
-      }
+      // 1.9.14：界面浮层颜色按「主题模式」判定（以前用 cfg.theme，切到夜间/跟随系统时界面浮层还是亮色）
+      const uiDark = mode === 'dark' || (mode === 'light' && isDarkBg(effTheme));
+      root.style.setProperty('--rd-surface', uiDark ? 'rgba(28,30,34,.96)' : 'rgba(255,255,255,.97)');
+      root.style.setProperty('--rd-line', uiDark ? 'rgba(255,255,255,.14)' : 'rgba(0,0,0,.1)');
+      root.style.setProperty('--rd-muted', uiDark ? 'rgba(255,255,255,.55)' : 'rgba(0,0,0,.5)');
+      if (rendition) applyRenditionStyle();
       mobiFrames.forEach(decorateFrame);
       if (pdfDoc && pdfMode === 'scroll') relayoutPdf();
       if (pdfDoc && pdfMode === 'single') renderPdfPage().catch(() => {});
+      refreshChapterInfo();
     }
 
     // ---------------- 进度 / 心跳 ----------------
@@ -273,8 +340,8 @@
     const tocBtn = iconBtn(ICONS.list, '阅读导航：目录 / 搜索 / 书签 / 笔记 (T)', () => toggleDrawer(tocPanel));
     const aiBtn = iconBtn(ICONS.ai, '阅读助手（AI）', () => toggleAi());
     const setBtn = iconBtn(ICONS.gear, '排版与背景', () => toggleSheet());
-    const bmBtn = iconBtn(ICONS.bookmark, '添加书签 (B)', addBookmark);
-    const noteBtn = iconBtn(ICONS.bookmark, '书签与笔记', () => { navTab = 'notes'; toggleDrawer(tocPanel, true); });
+    // 1.9.14：顶栏不再单独放「添加书签」按钮，统一并入「书签与笔记」面板（面板内有「＋ 添加当前页书签」）
+    const noteBtn = iconBtn(ICONS.bookmark, '书签与笔记', () => { navTab = 'bookmarks'; toggleDrawer(tocPanel, true); });
     const ttsBtn = iconBtn(ICONS.volume, '朗读 (P)', () => { if (ttsState.active) stopTts(); else startTts(); });
     const fullBtn = iconBtn(ICONS.focus, '沉浸阅读 (F)', toggleFullscreen);
 
@@ -282,12 +349,12 @@
       titleEl,
       h('span', { class: 'reader-meta' }, subEl, posEl, fmtEl));
 
-    // 中间操作区：上一页/下一页 + 导航 + 书签 + 朗读 + AI + 设置 + 沉浸
+    // 中间操作区：上一页/下一页 + 导航 + 书签与笔记 + 朗读 + AI + 设置 + 沉浸
     const actionNav = h('nav', { class: 'reader-actions' },
       h('span', { class: 'reader-pager' },
         iconBtn(ICONS.prev, '上一页 (←)', () => prevPage()),
         iconBtn(ICONS.next, '下一页 (→)', () => nextPage())),
-      tocBtn, bmBtn, noteBtn, ttsBtn, aiBtn, setBtn, fullBtn);
+      tocBtn, noteBtn, ttsBtn, aiBtn, setBtn, fullBtn);
 
     header.append(backBtn, identity, actionNav);
     const restoreBtn = h('button', { class: 'reader-restore-chrome', type: 'button', title: '显示工具栏', onclick: () => root.classList.toggle('chrome-visible') }, '☰ 工具栏');
@@ -322,12 +389,20 @@
       } else if (navTab === 'search') {
         renderSearch();
         navContent.append(searchBox, searchStatus, searchResults);
+      } else if (navTab === 'bookmarks' || navTab === 'notes') {
+        renderAnnList();
+        // 1.9.14：原顶栏「添加书签」并入「书签与笔记」面板
+        if (navTab === 'bookmarks') {
+          navContent.append(
+            h('button', { class: 'btn sm', style: 'width:100%;margin-bottom:10px', onclick: () => addBookmark() }, '＋ 添加当前页书签'),
+            annList);
+        } else {
+          navContent.append(
+            annList,
+            h('button', { class: 'btn ghost sm', style: 'width:100%;margin-top:10px', onclick: () => addWholeBookNote() }, '＋ 添加整书备注'));
+        }
       } else {
         renderAnnList();
-        if (navTab === 'notes') {
-          const add = h('button', { class: 'btn ghost sm', style: 'width:100%;margin-bottom:10px', onclick: () => addWholeBookNote() }, '＋ 添加整书备注');
-          navContent.append(add);
-        }
         navContent.append(annList);
       }
     }
@@ -625,7 +700,6 @@
     let settingsTab = 'common';
     const sheetBody = h('div', { class: 'settings-body' });
     const settingsTabsBar = h('div', { class: 'reader-tabs' });
-    const SETTING_TABS = [['common', '常用'], ['layout', '版式'], ['more', '更多']];
 
     function saveCfgAndApply(patch) {
       Object.assign(cfg, patch);
@@ -663,66 +737,94 @@
     const scaleReset = h('button', { class: 'btn sm ghost', type: 'button' }, '恢复默认字号');
     const scaleBar = h('div', { class: 'reader-scale-bar' }, h('span', { class: 'reader-scale-label' }, '文字缩放'), scaleMinus, scaleVal, scalePlus, scaleReset);
 
+    // 1.9.14：按格式显示设置页签——「版式」只在支持文字排版的格式显示；「更多」仅 PDF 时补亮度对比度
+    function settingTabsForFormat() {
+      const out = [];
+      if (CAP.theme || CAP.text || CAP.tone) out.push(['common', '常用']);
+      if (CAP.layout) out.push(['layout', '版式']);
+      out.push(['more', '更多']);
+      return out;
+    }
     function renderSettings() {
+      const tabs = settingTabsForFormat();
+      if (!tabs.some(([id]) => id === settingsTab)) settingsTab = tabs[0][0];
       settingsTabsBar.innerHTML = '';
-      for (const [id, label] of SETTING_TABS) {
+      for (const [id, label] of tabs) {
         settingsTabsBar.append(h('button', { type: 'button', 'aria-pressed': settingsTab === id ? 'true' : 'false', class: settingsTab === id ? 'selected' : '', onclick: () => { settingsTab = id; renderSettings(); } }, label));
       }
       sheetBody.innerHTML = '';
 
       if (settingsTab === 'common') {
-        // 书页背景
-        const themePicker = h('fieldset', { class: 'reader-theme-picker' }, h('legend', {}, '书页背景'));
-        const curMode = cfg.themeMode || 'light';
-        for (const t of THEME_MODES) {
-          const sw = h('button', { type: 'button', class: 'theme-swatch swatch-' + t.id + (curMode === t.id ? ' active' : ''), 'aria-pressed': curMode === t.id ? 'true' : 'false',
-            onclick: () => {
-              if (t.preset) { cfg.theme = t.preset; }
-              cfg.themeMode = t.id;
-              saveCfg(cfg); applyTheme(); renderSettings();
-            } }, h('span', { class: 'swatch-ic', html: curMode === t.id ? ICONS.check : ICONS.book }), t.name);
-          themePicker.append(sw);
+        let any = false;
+        if (CAP.theme) {
+          any = true;
+          // 书页背景
+          const themePicker = h('fieldset', { class: 'reader-theme-picker' }, h('legend', {}, '书页背景'));
+          const curMode = cfg.themeMode || 'light';
+          for (const t of THEME_MODES) {
+            const sw = h('button', { type: 'button', class: 'theme-swatch swatch-' + t.id + (curMode === t.id ? ' active' : ''), 'aria-pressed': curMode === t.id ? 'true' : 'false',
+              onclick: () => {
+                if (t.preset) { cfg.theme = t.preset; }
+                cfg.themeMode = t.id;
+                saveCfg(cfg); applyTheme(); renderSettings();
+              } }, h('span', { class: 'swatch-ic', html: curMode === t.id ? ICONS.check : ICONS.book }), t.name);
+            themePicker.append(sw);
+          }
+          sheetBody.append(themePicker);
         }
-        sheetBody.append(themePicker);
 
-        // 排版预设
-        const presets = h('div', { class: 'type-presets' });
-        for (const p of TYPE_PRESETS) {
-          const active = Object.entries(p.cfg).every(([k, v]) => cfg[k] === v);
-          presets.append(h('button', { type: 'button', class: active ? 'selected' : '', 'aria-pressed': active ? 'true' : 'false',
-            onclick: () => { saveCfgAndApply(p.cfg); renderSettings(); } }, p.name));
-        }
-        sheetBody.append(h('div', { class: 'reading-section-label' }, '排版预设'), presets);
+        if (CAP.text) {
+          any = true;
+          // 排版预设
+          const presets = h('div', { class: 'type-presets' });
+          for (const p of TYPE_PRESETS) {
+            const active = Object.entries(p.cfg).every(([k, v]) => cfg[k] === v);
+            presets.append(h('button', { type: 'button', class: active ? 'selected' : '', 'aria-pressed': active ? 'true' : 'false',
+              onclick: () => { saveCfgAndApply(p.cfg); renderSettings(); } }, p.name));
+          }
+          sheetBody.append(h('div', { class: 'reading-section-label' }, '排版预设'), presets);
 
-        sheetBody.append(
-          rangeRow('字号', 12, 42, 1, cfg.fontSize, v => v + 'px', v => { cfg.fontSize = v; saveCfg(cfg); applyTheme(); scaleVal.textContent = Math.round(v / 20 * 100) + '%'; }),
-          rangeRow('行距', 1.3, 2.4, 0.05, cfg.lineHeight, v => v.toFixed(2) + ' 倍', v => { cfg.lineHeight = v; saveCfg(cfg); applyTheme(); }),
-          rangeRow('段距', 0.5, 2, 0.1, cfg.paraSpace, v => v.toFixed(1) + ' 倍', v => { cfg.paraSpace = v; saveCfg(cfg); applyTheme(); })
-        );
+          sheetBody.append(
+            rangeRow('字号', 12, 42, 1, cfg.fontSize, v => v + 'px', v => { cfg.fontSize = v; saveCfg(cfg); applyTheme(); scaleVal.textContent = Math.round(v / 20 * 100) + '%'; }),
+            rangeRow('行距', 1.3, 2.4, 0.05, cfg.lineHeight, v => v.toFixed(2) + ' 倍', v => { cfg.lineHeight = v; saveCfg(cfg); applyTheme(); }),
+            rangeRow('段距', 0.5, 2, 0.1, cfg.paraSpace, v => v.toFixed(1) + ' 倍', v => { cfg.paraSpace = v; saveCfg(cfg); applyTheme(); })
+          );
+        }
 
-        // 背景色板 + 底纹（本项目自有）
-        const bgRow = h('div', { class: 'rd-bg-row' });
-        for (const p of BG_PRESETS) {
-          bgRow.append(h('button', { type: 'button', class: 'rd-bg' + (cfg.theme === p.id ? ' on' : ''), title: p.name, style: `background:${p.bg};color:${p.fg}`,
-            onclick: () => { cfg.theme = p.id; cfg.themeMode = isDarkBg(p.id) ? 'dark' : (p.id === 'cream' || p.id === 'sand' ? 'warm' : 'light'); saveCfg(cfg); applyTheme(); renderSettings(); } }));
+        if (CAP.theme) {
+          // 背景色板
+          const bgRow = h('div', { class: 'rd-bg-row' });
+          for (const p of BG_PRESETS) {
+            bgRow.append(h('button', { type: 'button', class: 'rd-bg' + (cfg.theme === p.id ? ' on' : ''), title: p.name, style: `background:${p.bg};color:${p.fg}`,
+              onclick: () => { cfg.theme = p.id; cfg.themeMode = isDarkBg(p.id) ? 'dark' : (p.id === 'cream' || p.id === 'sand' ? 'warm' : 'light'); saveCfg(cfg); applyTheme(); renderSettings(); } }));
+          }
+          sheetBody.append(h('div', { class: 'rd-sec-sub' }, '更多背景色'), bgRow);
         }
-        const txRow = h('div', { class: 'rd-tx-row' });
-        for (const t of TEXTURES) {
-          txRow.append(h('button', { type: 'button', class: 'rd-tx' + (cfg.texture === t.id ? ' on' : ''), onclick: () => { cfg.texture = t.id; saveCfg(cfg); applyTheme(); renderSettings(); } }, t.name));
+        if (CAP.texture) {
+          const txRow = h('div', { class: 'rd-tx-row' });
+          for (const t of TEXTURES) {
+            txRow.append(h('button', { type: 'button', class: 'rd-tx' + (cfg.texture === t.id ? ' on' : ''), onclick: () => { cfg.texture = t.id; saveCfg(cfg); applyTheme(); renderSettings(); } }, t.name));
+          }
+          sheetBody.append(h('div', { class: 'rd-sec-sub' }, '底纹'), txRow);
         }
-        sheetBody.append(h('div', { class: 'rd-sec-sub' }, '更多背景色'), bgRow, h('div', { class: 'rd-sec-sub' }, '底纹'), txRow);
+        if (!any) sheetBody.append(h('div', { class: 'rd-empty' }, h('p', {}, '当前格式以原始版式呈现，没有可调整的外观项。')));
       }
 
-      if (settingsTab === 'layout') {
-        sheetBody.append(
+      if (settingsTab === 'layout' && CAP.layout) {
+        const rows = [];
+        rows.push(
           selectRow('字体', FONTS.map(f => [f.id, f.name]), cfg.font, v => { cfg.font = v; saveCfg(cfg); applyTheme(); }),
           selectRow('字重', [['400', '常规'], ['500', '中等'], ['600', '加粗']], cfg.fontWeight || 400, v => { cfg.fontWeight = +v; saveCfg(cfg); applyTheme(); }),
           rangeRow('页边距', 16, 80, 1, cfg.margin == null ? 36 : cfg.margin, v => v + 'px', v => { cfg.margin = v; saveCfg(cfg); applyTheme(); }),
           rangeRow('字距', 0, 0.15, 0.002, cfg.letterSpacing == null ? 0.012 : cfg.letterSpacing, v => (v * 100).toFixed(1) + '%', v => { cfg.letterSpacing = v; saveCfg(cfg); applyTheme(); }),
-          selectRow('阅读宽度', TEXT_WIDTHS.map(w => [w.id, w.name]), cfg.textWidth || 'auto', v => { cfg.textWidth = v; saveCfg(cfg); applyTheme(); }),
-          selectRow('书页外观', PAPER_EFFECTS.map(p => [p.id, p.name]), cfg.paperEffect || 'soft', v => { cfg.paperEffect = v; saveCfg(cfg); applyTheme(); }),
-          selectRow('章节提示', [['off', '关闭'], ['screens', '剩余屏数'], ['time', '预计时间']], cfg.chapterInfo || 'screens', v => { cfg.chapterInfo = v; saveCfg(cfg); applyTheme(); refreshChapterInfo(); })
+          selectRow('阅读宽度', TEXT_WIDTHS.map(w => [w.id, w.name]), cfg.textWidth || 'auto', v => { cfg.textWidth = v; saveCfg(cfg); applyTheme(); })
         );
+        // 书页外观（纸张阴影）只对 TXT 的白色纸页生效；EPUB/MOBI 是透明底叠在主题底色上，不显示
+        if (CAP.paper) rows.push(selectRow('书页外观', PAPER_EFFECTS.map(p => [p.id, p.name]), cfg.paperEffect || 'soft', v => { cfg.paperEffect = v; saveCfg(cfg); applyTheme(); }));
+        // 章节提示：按格式显示为可用的提示项（见 refreshChapterInfo）
+        if (activeFormat === 'pdf') rows.push(selectRow('提示内容', [['off', '关闭'], ['screens', '当前页码']], cfg.chapterInfo === 'off' ? 'off' : 'screens', v => { cfg.chapterInfo = v; saveCfg(cfg); applyTheme(); refreshChapterInfo(); }));
+        else rows.push(selectRow('章节提示', [['off', '关闭'], ['screens', '章节 / 页码']], cfg.chapterInfo === 'off' ? 'off' : 'screens', v => { cfg.chapterInfo = v; saveCfg(cfg); applyTheme(); refreshChapterInfo(); }));
+        sheetBody.append(...rows);
       }
 
       if (settingsTab === 'more') {
@@ -733,20 +835,29 @@
             else if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
           }));
         }
+        // 翻页交互：只有可翻页的格式（EPUB/PDF/TXT/MOBI/CBZ）才显示
+        if (activeFormat !== 'ppt-convert' && activeFormat !== 'download') {
+          sheetBody.append(
+            toggleRow('点击左右两侧翻页', cfg.tapToTurn !== false, on => { cfg.tapToTurn = on; saveCfg(cfg); }),
+            toggleRow('左右滑动翻页', cfg.swipeToTurn !== false, on => { cfg.swipeToTurn = on; saveCfg(cfg); })
+          );
+        }
+        if (CAP.tone) {
+          // PDF 亮度 / 对比度（只在 PDF 显示）
+          sheetBody.append(
+            h('h3', { class: 'reading-section-label' }, 'PDF 亮度 / 对比度'),
+            h('div', { class: 'rd-tone-row' },
+              h('span', { class: 'rd-tone-l' }, '亮度'),
+              h('input', { type: 'range', min: '0.5', max: '1.8', step: '0.02', class: 'rd-range', value: String(cfg.pdfBright ?? 1), oninput: e => { cfg.pdfBright = +e.target.value; saveCfg(cfg); root.style.setProperty('--rd-pdf-b', String(cfg.pdfBright)); e.target.nextSibling.textContent = Math.round(cfg.pdfBright * 100) + '%'; } }),
+              h('span', { class: 'rd-range-v' }, Math.round((cfg.pdfBright ?? 1) * 100) + '%')),
+            h('div', { class: 'rd-tone-row' },
+              h('span', { class: 'rd-tone-l' }, '对比度'),
+              h('input', { type: 'range', min: '0.6', max: '2.2', step: '0.02', class: 'rd-range', value: String(cfg.pdfContrast ?? 1), oninput: e => { cfg.pdfContrast = +e.target.value; saveCfg(cfg); root.style.setProperty('--rd-pdf-c', String(cfg.pdfContrast)); e.target.nextSibling.textContent = Math.round(cfg.pdfContrast * 100) + '%'; } }),
+              h('span', { class: 'rd-range-v' }, Math.round((cfg.pdfContrast ?? 1) * 100) + '%')),
+            h('button', { type: 'button', class: 'btn ghost sm', onclick: () => { cfg.pdfBright = 1; cfg.pdfContrast = 1; saveCfg(cfg); root.style.setProperty('--rd-pdf-b', '1'); root.style.setProperty('--rd-pdf-c', '1'); renderSettings(); rdToast('已恢复默认'); } }, '恢复默认')
+          );
+        }
         sheetBody.append(
-          toggleRow('点击左右两侧翻页', cfg.tapToTurn !== false, on => { cfg.tapToTurn = on; saveCfg(cfg); }),
-          toggleRow('左右滑动翻页', cfg.swipeToTurn !== false, on => { cfg.swipeToTurn = on; saveCfg(cfg); }),
-          // PDF 亮度 / 对比度（本项目自有，放在「更多」）
-          h('h3', { class: 'reading-section-label' }, 'PDF 亮度 / 对比度'),
-          h('div', { class: 'rd-tone-row' },
-            h('span', { class: 'rd-tone-l' }, '亮度'),
-            h('input', { type: 'range', min: '0.5', max: '1.8', step: '0.02', class: 'rd-range', value: String(cfg.pdfBright ?? 1), oninput: e => { cfg.pdfBright = +e.target.value; saveCfg(cfg); root.style.setProperty('--rd-pdf-b', String(cfg.pdfBright)); e.target.nextSibling.textContent = Math.round(cfg.pdfBright * 100) + '%'; } }),
-            h('span', { class: 'rd-range-v' }, Math.round((cfg.pdfBright ?? 1) * 100) + '%')),
-          h('div', { class: 'rd-tone-row' },
-            h('span', { class: 'rd-tone-l' }, '对比度'),
-            h('input', { type: 'range', min: '0.6', max: '2.2', step: '0.02', class: 'rd-range', value: String(cfg.pdfContrast ?? 1), oninput: e => { cfg.pdfContrast = +e.target.value; saveCfg(cfg); root.style.setProperty('--rd-pdf-c', String(cfg.pdfContrast)); e.target.nextSibling.textContent = Math.round(cfg.pdfContrast * 100) + '%'; } }),
-            h('span', { class: 'rd-range-v' }, Math.round((cfg.pdfContrast ?? 1) * 100) + '%')),
-          h('button', { type: 'button', class: 'btn ghost sm', onclick: () => { cfg.pdfBright = 1; cfg.pdfContrast = 1; saveCfg(cfg); root.style.setProperty('--rd-pdf-b', '1'); root.style.setProperty('--rd-pdf-c', '1'); renderSettings(); rdToast('已恢复默认'); } }, '恢复默认'),
           h('div', { class: 'reader-shortcuts' },
             h('div', { class: 'reading-section-label' }, '快捷键'),
             h('dl', {},
@@ -767,13 +878,68 @@
     function curPageNo() {
       if (pdfDoc) return pdfPage;
       if (rendition) { const loc = rendition.currentLocation && rendition.currentLocation(); return loc && loc.start ? Math.round((loc.start.percentage || 0) * 100) : 1; }
+      if (txtView) return txtTotal ? Math.max(1, Math.min(100, Math.round((firstTxtLine() / txtTotal) * 100) || 1)) : 1;
+      if (mobiFrames.length) { const max = Math.max(1, body.scrollHeight - body.clientHeight); return Math.max(1, Math.min(100, Math.round(body.scrollTop / max * 100) + 1)); }
+      if (activeFormat === 'cbz') return cbzPageNo();
+      if (pptViewer && pptViewer.pages) return Math.max(1, (curLoc.page || prev.page || 1));
       return 1;
     }
+    // TXT 当前首行（依据 txtParas 中第一个进入视口的段落）
+    function firstTxtLine() {
+      if (!txtParas || !txtParas.length) return txtBase || 0;
+      const top = body.getBoundingClientRect().top;
+      for (let i = 0; i < txtParas.length; i++) {
+        if (txtParas[i].getBoundingClientRect().top >= top + 4) return txtBase + i;
+      }
+      return txtBase + txtParas.length - 1;
+    }
+    // CBZ 当前第几张图（视口上半部分进入的第一张）
+    function cbzPageNo() {
+      try {
+        const imgs = [...body.querySelectorAll('.rd-imgview img')];
+        const top = body.getBoundingClientRect().top + 4;
+        for (let i = 0; i < imgs.length; i++) {
+          const r = imgs[i].getBoundingClientRect();
+          if (r.bottom > top) return i + 1;
+        }
+        return Math.max(1, imgs.length);
+      } catch (_) { return 1; }
+    }
     function setPosText(txt) { posEl.textContent = txt || ''; }
+    // 1.9.14：章节提示——EPUB 用当前目录条目、TXT 用目录行号、PDF/MOBI/CBZ 用页码；关闭时不改副标题
     function refreshChapterInfo() {
-      // 给副标题补上章节 / 剩余屏数提示
-      if ((cfg.chapterInfo || 'screens') === 'off') return;
-      if (activeFormat === 'pdf' && pdfDoc) { subEl.textContent = (b.author ? b.author + ' · ' : '') + '原书第 ' + pdfPage + ' 页'; return; }
+      const mode = cfg.chapterInfo || 'screens';
+      if (mode === 'off') {
+        if (activeFormat !== 'ppt-convert') subEl.textContent = b.author || '';
+        return;
+      }
+      const author = b.author ? b.author + ' · ' : '';
+      if (activeFormat === 'pdf' && pdfDoc) { subEl.textContent = author + '原书第 ' + pdfPage + ' 页'; return; }
+      if (activeFormat === 'cbz') { subEl.textContent = author + '第 ' + cbzPageNo() + ' / ' + Math.max(1, data.pages || 0) + ' 幅'; return; }
+      if (activeFormat === 'mobi' && mobiFrames.length) {
+        const c = aiChapter('', null);
+        subEl.textContent = author + (c || ('MOBI · ' + Math.round(body.scrollTop / Math.max(1, body.scrollHeight - body.clientHeight) * 100) + '%'));
+        return;
+      }
+      if (activeFormat === 'ppt-convert' && pptViewer && pptViewer.pages) {
+        subEl.textContent = author + '第 ' + Math.max(1, curLoc.page || 1) + ' / ' + pptViewer.pages + ' 页';
+        return;
+      }
+      if (activeFormat === 'text' && txtView) {
+        const line = firstTxtLine();
+        const c = aiChapter('', line);
+        const pct = txtTotal ? Math.round(line / txtTotal * 100) : 0;
+        subEl.textContent = author + (c ? c + ' · ' : '') + pct + '%';
+        return;
+      }
+      if (rendition) {
+        try {
+          const st = (rendition.currentLocation() || {}).start || {};
+          const c = aiChapter(st.href, null);
+          const pct = Math.round((st.percentage || 0) * 100);
+          subEl.textContent = author + (c ? c + ' · ' : '') + pct + '%';
+        } catch (_) {}
+      }
     }
     function updateFooter(percent, label) {
       const pct = clamp(Math.round(percent || 0), 0, 100);
@@ -788,7 +954,7 @@
       if (!n || n < 1) { pageInput.value = String(curPageNo()); return; }
       if (pdfDoc) { pdfPage = clamp(n, 1, pdfDoc.numPages || 1); if (pdfMode === 'scroll') scrollToPdfPage(pdfPage); else renderPdfPage(); pageInput.blur(); return; }
       if (rendition) {
-        try { const loc = rendition.currentLocation && rendition.currentLocation(); const pct = clamp(n, 1, 100) / 100; const inv = rendition.book && rendition.book.locations; if (inv && inv.length) rendition.display(inv.cfiFromPercentage(pct)); } catch (_) {}
+        try { const pct = clamp(n, 1, 100) / 100; const inv = rendition.book && rendition.book.locations; if (inv && inv.length) rendition.display(inv.cfiFromPercentage(pct)); } catch (_) {}
         pageInput.blur(); return;
       }
       if (txtView && txtTotal) {
@@ -796,21 +962,32 @@
         if (txtGotoLine) txtGotoLine(line);
         pageInput.blur(); return;
       }
+      if (pptViewer && pptViewer.goTo) { pptViewer.goTo(clamp(n, 1, pptViewer.pages || 1) - 1); pageInput.blur(); return; }
+      if (activeFormat === 'cbz') { seekPercent(n); pageInput.blur(); return; }
+      if (mobiFrames.length) { body.scrollTop = ((clamp(n, 1, 100) - 1) / 100) * Math.max(1, body.scrollHeight - body.clientHeight); pageInput.blur(); return; }
+      pageInput.blur();
     }
     function seekPercent(pct) {
       if (pdfDoc) { pdfPage = clamp(Math.round((pct / 100) * (pdfDoc.numPages || 1)) || 1, 1, pdfDoc.numPages || 1); if (pdfMode === 'scroll') scrollToPdfPage(pdfPage); else renderPdfPage(); return; }
       if (rendition) { try { const inv = rendition.book && rendition.book.locations; if (inv && inv.length) rendition.display(inv.cfiFromPercentage(clamp(pct, 0, 100) / 100)); } catch (_) {} return; }
-      if (txtView) { const max = Math.max(1, body.scrollHeight - body.clientHeight); body.scrollTop = (pct / 100) * max; return; }
+      if (txtView && txtTotal) { const line = clamp(Math.round((pct / 100) * txtTotal), 0, txtTotal); if (txtGotoLine) txtGotoLine(line); return; }
+      if (pptViewer && pptViewer.goTo && pptViewer.pages) { pptViewer.goTo(clamp(Math.round((pct / 100) * (pptViewer.pages - 1)), 0, pptViewer.pages - 1)); return; }
+      if (activeFormat === 'cbz') {
+        const imgs = [...body.querySelectorAll('.rd-imgview img')];
+        const idx = clamp(Math.round((pct / 100) * Math.max(0, imgs.length - 1)), 0, Math.max(0, imgs.length - 1));
+        if (imgs[idx]) imgs[idx].scrollIntoView({ block: 'start' });
+        return;
+      }
       const max = Math.max(1, body.scrollHeight - body.clientHeight);
       body.scrollTop = (pct / 100) * max;
     }
 
     function bumpFont(d) {
+      if (!CAP.scale) return;
       cfg.fontSize = clamp(cfg.fontSize + d, 12, 42);
       saveCfg(cfg); applyTheme();
       scaleVal.textContent = Math.round(cfg.fontSize / 20 * 100) + '%';
       if (sheet.classList.contains('open')) renderSettings();
-      if (pdfDoc) { pdfZoom = 0; renderPdfPage().catch(() => {}); }
     }
     function toggleSheet(show) {
       const on = show === undefined ? !sheet.classList.contains('open') : show;
@@ -1470,11 +1647,9 @@
             pos: Math.round(body.scrollTop), quote: (curLoc.percent != null ? Math.round(curLoc.percent * 100) + '%' : '')
           })
         });
-        anns.push(r.annotation); refreshAnnBadge(); renderAnnList();
-        const keep = bmBtn.innerHTML;
-        bmBtn.innerHTML = ICONS.check;
-        bmBtn.classList.add('active');
-        setTimeout(() => { bmBtn.innerHTML = keep; bmBtn.classList.remove('active'); }, 1200);
+        anns.push(r.annotation); refreshAnnBadge(); renderNavContent();
+        rdToast('已添加书签');
+        return r.annotation;
       } catch (e) { alert(e.message); }
     }
 
@@ -1565,7 +1740,7 @@
       if (k === 't' || k === 'T') return toggleDrawer(tocPanel);
       if (k === 'b' || k === 'B') return addBookmark();
       if (k === 'f' || k === 'F') return toggleFullscreen();
-      if (k === 'p' || k === 'P') { if (!(state.site && state.site.tts && state.site.tts.enabled === false)) { if (ttsState.active) stopTts(); else startTts(); } return; }
+      if (k === 'p' || k === 'P') { if (CAP.tts && !(state.site && state.site.tts && state.site.tts.enabled === false)) { if (ttsState.active) stopTts(); else startTts(); } return; }
       if (k === '+' || k === '=') { bumpFont(1); return; }
       if (k === '-') { bumpFont(-1); return; }
       // 1.9.0：TV 端方向键交给遥控器空间导航（用来在页码/缩放这些控件之间移动焦点），
@@ -1588,7 +1763,17 @@
         else if (pdfMode === 'spread' && pdfPage + 1 < pdfDoc.numPages) { pdfPage = Math.min(pdfDoc.numPages, pdfPage + 2); renderPdfPage(); }
         return;
       }
-      if (pptViewer && pptViewer.goTo) { try { pptViewer.goTo(Math.min((pptViewer.pages || 1) - 1, (curLoc.page || 1))); } catch (_) {} }
+      // 1.9.14：PPT 用 goTo（0 基）；以前传的是 curLoc.page 导致翻到同一页/越界
+      if (pptViewer && pptViewer.goTo) {
+        const cur = Math.max(0, (curLoc.page || 1) - 1);
+        try { pptViewer.goTo(Math.min((pptViewer.pages || 1) - 1, cur + 1)); } catch (_) {}
+        return;
+      }
+      if (activeFormat === 'cbz') { stepCbzPage(1); return; }
+      if (mobiFrames.length) {
+        body.scrollTop = body.scrollTop + body.clientHeight * 0.9;
+        return;
+      }
       body.scrollTop = body.scrollTop + body.clientHeight * 0.9;
     }
     function prevPage() {
@@ -1599,7 +1784,23 @@
         else if (pdfMode === 'spread' && pdfPage > 1) { pdfPage = Math.max(1, pdfPage - 2); renderPdfPage(); }
         return;
       }
+      if (pptViewer && pptViewer.goTo) {
+        const cur = Math.max(0, (curLoc.page || 1) - 1);
+        try { pptViewer.goTo(Math.max(0, cur - 1)); } catch (_) {}
+        return;
+      }
+      if (activeFormat === 'cbz') { stepCbzPage(-1); return; }
       body.scrollTop = body.scrollTop - body.clientHeight * 0.9;
+    }
+    // CBZ 逐图翻页：按当前所在图片序号 ±1 对齐到图片顶部
+    function stepCbzPage(d) {
+      try {
+        const imgs = [...body.querySelectorAll('.rd-imgview img')];
+        if (!imgs.length) return;
+        const cur = cbzPageNo() - 1;
+        const idx = clamp(cur + d, 0, imgs.length - 1);
+        imgs[idx].scrollIntoView({ block: 'start', behavior: 'smooth' });
+      } catch (_) {}
     }
     function setImmersiveHint() { /* 预留：翻页时的沉浸提示 */ }
 
@@ -1699,7 +1900,12 @@
     window.addEventListener('popstate', onPopState);
 
     // ================= 渲染各格式 =================
-    root.append(header, scaleBar, body, footer, tocPanel, annPanel, aiPanel, sheet, selBar, ttsBar, restoreBtn, immersProg);
+    // 1.9.14：按格式显示/隐藏缩放条、朗读按钮；不支持的入口直接不出现
+    if (!CAP.scale) { try { scaleBar.remove(); scaleBar.style.display = 'none'; } catch (_) {} }
+    const ttsOffByAdmin = !!(state.site && state.site.tts && state.site.tts.enabled === false);
+    if (!CAP.tts || ttsOffByAdmin) ttsBtn.style.display = 'none';
+    // 1.9.14：CAP.scale=false 时 scaleBar 已 remove 并隐藏；这里按能力决定是否挂入，避免已移除节点又被 append 回去
+    root.append(header, ...(CAP.scale ? [scaleBar] : []), body, footer, tocPanel, annPanel, aiPanel, sheet, selBar, ttsBar, restoreBtn, immersProg);
     document.body.append(root);
     opening = false;   // 已经挂上屏幕，后续允许换书再开（open 会先收掉这一层）
 
@@ -1710,7 +1916,7 @@
     footer.append(
       h('div', { class: 'reader-progress-row' }, footerLoc, footerRange, footerPct),
       h('div', { class: 'reader-footer-row' },
-        h('span', { class: 'reader-tap-hint' }, '点击两侧或左右滑动翻页'),
+        h('span', { class: 'reader-tap-hint' }, activeFormat === 'ppt-convert' ? '使用下方页码或方向键翻页' : '点击两侧或左右滑动翻页'),
         h('div', { class: 'reader-pagination' },
           prevPageBtn,
           h('form', { class: 'page-jump', onsubmit: e => { e.preventDefault(); jumpByPageInput(); } }, pageInput, pageTotal, h('button', { type: 'submit', class: 'icon-button page-jump-submit', title: '跳转', 'aria-label': '跳转' }, '→')),
@@ -1729,8 +1935,10 @@
     titleEl.textContent = data.title;
     subEl.textContent = b.author || '';
 
-    renderNavTabs();
-    renderNavContent();
+      renderNavTabs();
+      renderNavContent();
+      // 1.9.14：等这一帧根节点挂上 DOM 后再刷新副标题（章节提示取得到 layout）
+      requestAnimationFrame(() => refreshChapterInfo());
 
     // ---- 键盘/点击翻页与沉浸交互 ----
     // 沉浸阅读：点中间显示工具栏；再点中间收起；点两侧翻页
@@ -1781,11 +1989,10 @@
     ensureViewport();
     applyTheme();
     scaleVal.textContent = Math.round(cfg.fontSize / 20 * 100) + '%';
-    scaleReset.addEventListener('click', () => { cfg.fontSize = DEFAULT_CFG.fontSize; cfg.lineHeight = DEFAULT_CFG.lineHeight; cfg.paraSpace = DEFAULT_CFG.paraSpace; saveCfg(cfg); applyTheme(); scaleVal.textContent = Math.round(cfg.fontSize / 20 * 100) + '%'; if (sheet.classList.contains('open')) renderSettings(); if (pdfDoc) { pdfZoom = 0; renderPdfPage().catch(() => {}); } });
+    scaleReset.addEventListener('click', () => { cfg.fontSize = DEFAULT_CFG.fontSize; cfg.lineHeight = DEFAULT_CFG.lineHeight; cfg.paraSpace = DEFAULT_CFG.paraSpace; saveCfg(cfg); applyTheme(); scaleVal.textContent = Math.round(cfg.fontSize / 20 * 100) + '%'; if (sheet.classList.contains('open')) renderSettings(); });
     // 管理员关闭 TTS 时不显示朗读入口
-    const ttsOff = state.site && state.site.tts && state.site.tts.enabled === false;
-    if (ttsOff) { ttsBtn.style.display = 'none'; }
-    else ttsInit();
+    const ttsOff = ttsOffByAdmin;
+    if (!ttsOff && CAP.tts) ttsInit();
     api('/ai/config').then(c => {
       aiEnabled = !!c.enabled;
       aiQuota.textContent = c.quota ? `今日 ${c.quota.left}/${c.quota.limit}` : '';
@@ -1897,6 +2104,7 @@
         currentCfi = loc.start.cfi;
         saveProgress({ cfi: loc.start.cfi, pct });
         highlightToc(loc.start.href);
+        refreshChapterInfo();
       });
       rendition.on('selected', (cfiRange, contents) => {
         let text = '';
@@ -1996,7 +2204,8 @@
         sampled++;
       }
       if (sampled && colorful / sampled > 0.02) { canvas.classList.add('pdf-colorful'); return; }
-      const p = presetOf(cfg.theme);
+      // 1.9.14：按模式解析后的有效配色取色（夜间/暖纸/系统模式下以前用错了颜色）
+      const p = effPalette().p;
       const hex = s => [parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16)];
       const bg = hex(p.bg), fg = hex(p.fg);
       // 灰度 → 颜色查表：v=0（黑字）→ 前景色；v=255（白纸）→ 透明（露出主题底色与底纹）
@@ -2402,6 +2611,7 @@
           const pct = txtTotal ? Math.round((first / txtTotal) * 100) : 0;
           saveProgress({ line: first, pct, pos: Math.round(st) });
           updateFooter(pct, hint.textContent);
+          refreshChapterInfo();
         }
       }, { passive: true });
 
@@ -2410,32 +2620,46 @@
     }
 
     // ---------- MOBI ----------
+    // 1.9.14：样式改为可重复更新（以前 doc.__decorated 之后整段跳过，改字号/主题/行距对已加载章节都不生效）
     function decorateFrame(frame) {
       try {
         const doc = frame.contentDocument;
-        if (!doc || doc.__decorated) return;
-        doc.__decorated = true;
-        const p = presetOf(cfg.theme);
-        const style = doc.createElement('style');
+        if (!doc || !doc.head) return;
+        const p = effPalette().p;
+        const fs = clamp(Number(cfg.fontSize) || 19, 12, 42) + 'px';
+        const lh = String(clamp(Number(cfg.lineHeight) || 1.9, 1.3, 2.4));
+        const para = (Number(cfg.paraSpace == null ? 0.6 : cfg.paraSpace) * 1.4).toFixed(2) + 'em';
+        const m = clamp(Number(cfg.margin == null ? 36 : cfg.margin), 0, 80);
+        const w = TEXT_WIDTHS.find(x => x.id === String(cfg.textWidth || 'auto')) || TEXT_WIDTHS[0];
+        const maxW = w.id === 'fill' ? '' : Math.max(360, w.px - m * 2) + 'px';
+        const ls = (cfg.letterSpacing == null ? 0.012 : cfg.letterSpacing) + 'em';
+        const fw = String(cfg.fontWeight || 400);
+        const fontCss = (FONTS.find(f => f.id === cfg.font) || FONTS[0]).css;
+        const link = isDarkBg(effPalette().effTheme) || effPalette().mode === 'dark' ? '#93c5fd' : '#2563eb';
+        let style = doc.getElementById('rd-mobi-style');
+        if (!style) { style = doc.createElement('style'); style.id = 'rd-mobi-style'; doc.head.append(style); }
         style.textContent = `
           html,body{background:transparent !important;color:${p.fg} !important;}
-          body{font-size:${cfg.fontSize}px !important;line-height:${cfg.lineHeight} !important;
-               font-family:${(FONTS.find(f => f.id === cfg.font) || FONTS[0]).css} !important;
-               padding:0 4px !important;margin:0 !important;}
-          p{margin:0 0 ${cfg.paraSpace}em !important;}
+          body{font-size:${fs} !important;line-height:${lh} !important;font-weight:${fw} !important;
+               letter-spacing:${ls} !important;font-family:${fontCss} !important;
+               padding:0 ${m}px !important;margin:0 auto !important;${maxW ? `max-width:${maxW} !important;` : ''}box-sizing:border-box !important;}
+          body p, body blockquote, body li, body dd{margin-top:0 !important;margin-bottom:${para} !important;}
           img{max-width:100% !important;height:auto !important;}
-          a{color:${isDarkBg(cfg.theme) ? '#93c5fd' : '#2563eb'} !important;}
+          a{color:${link} !important;}
           ::selection{background:#fde68a;color:#111;}`;
-        doc.head.append(style);
         guardExternalLinks(doc);
         const resize = () => { try { frame.style.height = Math.max(200, doc.documentElement.scrollHeight + 8) + 'px'; } catch (_) {} };
         resize();
+        setTimeout(resize, 120);
         setTimeout(resize, 500);
-        doc.addEventListener('mouseup', () => {
-          const sel = doc.getSelection();
-          const text = (sel && sel.toString().trim()) || '';
-          if (text) showSel(text.slice(0, 400), { pos: Math.round(body.scrollTop) });
-        });
+        if (!doc.__rdSelBound) {
+          doc.__rdSelBound = true;
+          doc.addEventListener('mouseup', () => {
+            const sel = doc.getSelection();
+            const text = (sel && sel.toString().trim()) || '';
+            if (text) showSel(text.slice(0, 400), { pos: Math.round(body.scrollTop) });
+          });
+        }
       } catch (_) {}
     }
 
@@ -2491,13 +2715,26 @@
         }
       }
       await loadMore(Math.min(3, mobiSections.length));
+      let lastMobiSave = 0;
       body.addEventListener('scroll', () => {
-        saveProgress({ pos: Math.round(body.scrollTop), pct: Math.round(body.scrollTop / Math.max(1, body.scrollHeight - body.clientHeight) * 100) });
+        const max = Math.max(1, body.scrollHeight - body.clientHeight);
+        const pct = Math.round(body.scrollTop / max * 100);
+        const now = Date.now();
+        if (now - lastMobiSave > 250) {
+          lastMobiSave = now;
+          posEl.textContent = pct + '%';
+          updateFooter(pct, 'MOBI 正文');
+          refreshChapterInfo();
+        }
+        saveProgress({ pos: Math.round(body.scrollTop), pct });
         if (body.scrollTop > body.scrollHeight - body.clientHeight * 2 && mobiLoaded < mobiSections.length) loadMore(2);
       });
       if (prev.pos) body.scrollTop = prev.pos;
+      pageTotal.textContent = ' / 100';
       posEl.textContent = 'MOBI';
-      updateFooter(0, '正文');
+      updateFooter(Math.round(body.scrollTop / Math.max(1, body.scrollHeight - body.clientHeight) * 100) || 0, 'MOBI 正文');
+      posEl.textContent = Math.round(body.scrollTop / Math.max(1, body.scrollHeight - body.clientHeight) * 100) + '%';
+      refreshChapterInfo();
     }
 
     // ---------- CBZ ----------
@@ -2506,7 +2743,23 @@
       body.append(view);
       for (let i = 0; i < data.pages; i++) view.append(h('img', { src: `/api/books/${b.id}/cbz/${i}${tokenQ()}`, loading: 'lazy' }));
       if (prev.pos) body.scrollTop = prev.pos;
-      body.addEventListener('scroll', () => { const p = Math.round(body.scrollTop / Math.max(1, body.scrollHeight - body.clientHeight) * 100); saveProgress({ pos: Math.round(body.scrollTop), pct: p }); updateFooter(p, '漫画 / 图片'); });
+      let lastCbzSave = 0;
+      body.addEventListener('scroll', () => {
+        const max = Math.max(1, body.scrollHeight - body.clientHeight);
+        const p = Math.round(body.scrollTop / max * 100);
+        const now = Date.now();
+        if (now - lastCbzSave > 250) {
+          lastCbzSave = now;
+          posEl.textContent = cbzPageNo() + ' / ' + Math.max(1, data.pages || 0);
+          updateFooter(p, '漫画 / 图片');
+          refreshChapterInfo();
+        }
+        saveProgress({ pos: Math.round(body.scrollTop), pct: p, page: cbzPageNo() });
+      });
+      pageTotal.textContent = ' / ' + Math.max(1, data.pages || 0);
+      posEl.textContent = cbzPageNo() + ' / ' + Math.max(1, data.pages || 0);
+      updateFooter(Math.round(body.scrollTop / Math.max(1, body.scrollHeight - body.clientHeight) * 100), '漫画 / 图片');
+      refreshChapterInfo();
     }
 
     // ---------- PPT：逐页栅格化 → 图片 PDF ----------
@@ -2672,7 +2925,6 @@
     }
 
     // ---------- 1.6.3：PPT / PPTX 直接用浏览器渲染（支持旧版二进制 .ppt） ----------
-    let pptViewer = null;
 
     async function buildPptNative() {
       body.innerHTML = '';
@@ -2690,8 +2942,11 @@
           extraActions: data.imagePdfUrl ? [{ label: 'PDF 版', onClick: openImagePdf }] : [],
           onPage: (i, n) => {
             posEl.textContent = `${i + 1}/${n}`;
+            pageInput.value = String(i + 1);
+            pageTotal.textContent = ' / ' + n;
             updateFooter((i + 1) / n * 100, '第 ' + (i + 1) + ' 页 / ' + n);
             saveProgress({ page: i + 1, pages: n, pct: Math.round((i + 1) / n * 100) });
+            refreshChapterInfo();
           },
           onPdfSaved: async r => {
             const go = confirm(`已生成 ${r.pages} 页 PDF，并作为本书的新版本入库。${r.fallback ? '\n（书籍目录不可写，已保存到应用数据目录）' : ''}\n\n现在打开 PDF 版本吗？`);
@@ -2790,14 +3045,21 @@
     }
 
     function attachSwipe(el) {
-      let sx = 0, sy = 0, st = 0;
+      let sx = 0, sy = 0, st = 0, settled = false;   // settled：本次触摸只在 touchstart 所在层处理，避免 body 与内层容器重复触发
       el.addEventListener('touchstart', e => {
         if (cfg.swipeToTurn === false) return;
         if (e.touches.length !== 1) return;
+        if (e.__rdSwipe) return;   // 同一事件冒泡到多个已绑定容器时只处理一次
+        e.__rdSwipe = true;
+        settled = true;
         sx = e.touches[0].clientX; sy = e.touches[0].clientY; st = Date.now();
       }, { passive: true });
       el.addEventListener('touchend', e => {
         if (cfg.swipeToTurn === false) return;
+        if (e.__rdSwipeEnd) return;
+        e.__rdSwipeEnd = true;
+        if (!settled) return;   // 没有对应的 touchstart（例如单指放在翻页按钮上松开），不算滑动
+        settled = false;
         const t = e.changedTouches[0];
         if (!t) return;
         const dx = t.clientX - sx, dy = t.clientY - sy;
@@ -2807,6 +3069,9 @@
         if (dx < 0) nextPage(); else prevPage();
       }, { passive: true });
     }
+    // 1.9.14：滑动翻页对所有可翻页格式生效（以前只绑在 EPUB / PDF 的容器上）
+    // 绑定在 body 上，TXT/MOBI/CBZ 的滚动内容都包含在内
+    attachSwipe(body);
 
     // ---------- 分发 ----------
     if (data.type === 'epub') await buildEpub();

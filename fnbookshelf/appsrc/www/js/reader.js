@@ -1,4 +1,4 @@
-/* 飞牛书屋阅读器 1.9.14
+/* 飞牛书屋阅读器 1.9.15
    界面与交互整体重做（.reader-refined 全新设计体系）；
    保留本项目自身能力：EPUB / PDF / MOBI / TXT / CBZ / PPTX(浏览器内直接渲染)、
    书内 AI 阅读助手、TTS 朗读、书签高亮笔记。不包含任何 OCR 入口。
@@ -41,10 +41,11 @@
     { id: 'system', name: '系统', preset: '' }
   ];
   // 排版预设
+  // 1.9.15：排版预设精简为 3 档——删除「小说」，原「经管」改名「标准」、原「技术」改名「紧密」
+  // （id 保持不变，已保存的偏好与旧版兼容）
   const TYPE_PRESETS = [
-    { id: 'novel', name: '小说', cfg: { font: 'serif', fontSize: 21, lineHeight: 1.9, margin: 24, letterSpacing: 0.02, paraSpace: 0.8, fontWeight: 400 } },
-    { id: 'biz', name: '经管', cfg: { font: 'serif', fontSize: 20, lineHeight: 1.75, margin: 28, letterSpacing: 0.012, paraSpace: 1, fontWeight: 400 } },
-    { id: 'tech', name: '技术', cfg: { font: 'sans', fontSize: 18, lineHeight: 1.6, margin: 20, letterSpacing: 0, paraSpace: 0.8, fontWeight: 400 } },
+    { id: 'biz', name: '标准', cfg: { font: 'serif', fontSize: 20, lineHeight: 1.68, margin: 28, letterSpacing: 0.012, paraSpace: 0.8, fontWeight: 400 } },
+    { id: 'tech', name: '紧密', cfg: { font: 'sans', fontSize: 18, lineHeight: 1.5, margin: 20, letterSpacing: 0, paraSpace: 0.6, fontWeight: 400 } },
     { id: 'big', name: '大字', cfg: { font: 'sans', fontSize: 26, lineHeight: 1.85, margin: 18, letterSpacing: 0.03, paraSpace: 1, fontWeight: 500 } }
   ];
   const TEXT_WIDTHS = [
@@ -171,16 +172,40 @@
     // 1.9.14：按格式声明能力边界——只显示真正生效的设置项/按钮
     //   text=字号/行距等文字排版；layout=版式页签；paper=书页外观；texture=底纹；tone=PDF 亮度对比度；scale=文字缩放条；theme=背景与配色；tts=朗读
     const CAP = (() => {
-      const base = { text: false, layout: false, paper: false, texture: false, tone: false, scale: false, theme: false, tts: true };
+      // 1.9.15：新增 wake=保持屏幕常亮是否可真正生效（需浏览器 Wake Lock API，且内容不是 iframe —— 整页 iframe 拿不到用户激活，申请不到）
+      const base = { text: false, layout: false, paper: false, texture: false, tone: false, scale: false, theme: false, tts: true, wake: true };
       if (activeFormat === 'epub') return Object.assign(base, { text: true, layout: true, texture: true, scale: true, theme: true });
       if (activeFormat === 'pdf') return Object.assign(base, { texture: true, tone: true, theme: true });
       if (activeFormat === 'text') return Object.assign(base, { text: true, layout: true, paper: true, scale: true, theme: true });
       if (activeFormat === 'mobi') return Object.assign(base, { text: true, layout: true, texture: true, scale: true, theme: true });
       if (activeFormat === 'cbz') return Object.assign(base, { texture: true, theme: true, tts: false });
-      if (activeFormat === 'ppt-convert') return Object.assign(base, { tts: false });
+      if (activeFormat === 'ppt-convert') return Object.assign(base, { tts: false, wake: false });
       return Object.assign(base, { tts: false });
     })();
     let wakeLock = null;
+    // ---------------- 1.9.15：保持屏幕常亮 ----------------
+    // 以前只在切换开关那一刻申请一次：重新打开书、切到别的标签再回来（浏览器会自动释放）都不会重新申请，
+    // 「开了常亮却没生效」。现在统一走这里：按 cfg.keepAwake 申请/释放，并监听可见性变化自动补申请。
+    async function syncWakeLock(force) {
+      if (!('wakeLock' in navigator)) return;
+      if (!CAP.wake || !cfg.keepAwake) {
+        if (wakeLock) { try { await wakeLock.release(); } catch (_) {} wakeLock = null; }
+        return;
+      }
+      if (document.visibilityState !== 'hidden') { /* visible：正常申请 */ } else return;
+      if (!force && wakeLock && !wakeLock.released) return;
+      try {
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => { wakeLock = null; });
+      } catch (_) { wakeLock = null; }
+    }
+    function onWakeVisibility() {
+      if (closed) return;
+      if (document.visibilityState === 'hidden') return;
+      if (CAP.wake && cfg.keepAwake) syncWakeLock(true);
+    }
+    document.addEventListener('visibilitychange', onWakeVisibility);
+    window.addEventListener('pageshow', onWakeVisibility);
     let searchHits = [], searchIdx = -1, searchQuery = '';
 
     const prev = data.progress || {};
@@ -828,21 +853,35 @@
       }
 
       if (settingsTab === 'more') {
-        if ('wakeLock' in navigator) {
+        // ---------- 1.9.15：更多页签逐格式核对，只显示该格式真实生效的项 ----------
+        // 可翻页的格式（EPUB/PDF/TXT/MOBI/CBZ）：点击左右两侧翻页、左右滑动翻页都真实生效
+        //   （EPUB/MOBI 的正文在 iframe 里，1.9.15 起在内容文档内也补绑了监听）
+        // PPT：原生查看器自己管翻页（底栏按钮 / 方向键 / 悬浮条），点击与滑动翻页无效 → 不显示
+        // 其他（仅下载）：不显示
+        const canTurn = ['epub', 'pdf', 'text', 'mobi', 'cbz'].includes(activeFormat);
+        let moreAny = false;
+        // 保持屏幕常亮：必须由 Wake Lock API 驱动，且整页 iframe（PPT）申请不到 → 只在能生效的格式显示
+        if (CAP.wake && 'wakeLock' in navigator) {
+          moreAny = true;
           sheetBody.append(toggleRow('保持屏幕常亮', cfg.keepAwake, async on => {
             cfg.keepAwake = on; saveCfg(cfg);
-            if (on) { try { wakeLock = await navigator.wakeLock.request('screen'); } catch (_) { rdToast('当前环境不支持保持常亮'); cfg.keepAwake = false; saveCfg(cfg); } }
-            else if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
+            if (on) {
+              await syncWakeLock();
+              if (!wakeLock) { cfg.keepAwake = false; saveCfg(cfg); rdToast('当前环境不支持保持常亮'); renderSettings(); }
+            } else {
+              await syncWakeLock();
+            }
           }));
         }
-        // 翻页交互：只有可翻页的格式（EPUB/PDF/TXT/MOBI/CBZ）才显示
-        if (activeFormat !== 'ppt-convert' && activeFormat !== 'download') {
+        if (canTurn) {
+          moreAny = true;
           sheetBody.append(
             toggleRow('点击左右两侧翻页', cfg.tapToTurn !== false, on => { cfg.tapToTurn = on; saveCfg(cfg); }),
             toggleRow('左右滑动翻页', cfg.swipeToTurn !== false, on => { cfg.swipeToTurn = on; saveCfg(cfg); })
           );
         }
         if (CAP.tone) {
+          moreAny = true;
           // PDF 亮度 / 对比度（只在 PDF 显示）
           sheetBody.append(
             h('h3', { class: 'reading-section-label' }, 'PDF 亮度 / 对比度'),
@@ -857,17 +896,32 @@
             h('button', { type: 'button', class: 'btn ghost sm', onclick: () => { cfg.pdfBright = 1; cfg.pdfContrast = 1; saveCfg(cfg); root.style.setProperty('--rd-pdf-b', '1'); root.style.setProperty('--rd-pdf-c', '1'); renderSettings(); rdToast('已恢复默认'); } }, '恢复默认')
           );
         }
+        // 快捷键：按该格式真实可用的键位列出（朗读 P 只在支持朗读的格式显示，文字放大/缩小只在有缩放条的格式显示）
+        const ttsKeyOn = CAP.tts && !ttsOffByAdmin;
+        const keyItems = [
+          ['上一页 / 下一页', '← / →、PageUp / PageDown'],
+          ['目录', 'T'],
+          ['书签', 'B']
+        ];
+        if (ttsKeyOn) keyItems.push(['朗读', 'P']);
+        if (CAP.scale) keyItems.push(['放大 / 缩小文字', '+ / −']);
+        keyItems.push(['沉浸阅读', 'F'], ['退出', 'Esc']);
+        const kdl = h('dl', {});
+        for (const [k, v] of keyItems) kdl.append(h('dt', {}, k), h('dd', {}, v));
+        if (!moreAny) {
+          // 没有可生效的外观/行为开关时（理论上只剩「仅下载」格式），明确说明而不是留一片空白
+          sheetBody.append(h('div', { class: 'rd-empty', style: 'padding:14px 0 0' }, h('p', {}, '当前格式没有可调整的更多设置。')));
+        }
+        // 恢复默认设置：把阅读偏好恢复默认，并同步释放/恢复常亮（以前只改配置，屏幕还一直亮着）
         sheetBody.append(
           h('div', { class: 'reader-shortcuts' },
             h('div', { class: 'reading-section-label' }, '快捷键'),
-            h('dl', {},
-              h('dt', {}, '上一页 / 下一页'), h('dd', {}, '← / →、PageUp / PageDown'),
-              h('dt', {}, '目录'), h('dd', {}, 'T'),
-              h('dt', {}, '书签'), h('dd', {}, 'B'),
-              h('dt', {}, '朗读'), h('dd', {}, 'P'),
-              h('dt', {}, '沉浸阅读'), h('dd', {}, 'F'),
-              h('dt', {}, '退出'), h('dd', {}, 'Esc'))),
-          h('button', { type: 'button', class: 'btn ghost sm', style: 'margin-top:12px', onclick: () => { Object.assign(cfg, DEFAULT_CFG); saveCfg(cfg); applyTheme(); renderSettings(); rdToast('已恢复默认设置'); } }, '恢复默认设置')
+            kdl),
+          h('button', { type: 'button', class: 'btn ghost sm', style: 'margin-top:12px', onclick: async () => {
+            Object.assign(cfg, DEFAULT_CFG); saveCfg(cfg); applyTheme();
+            await syncWakeLock();
+            renderSettings(); rdToast('已恢复默认设置');
+          } }, '恢复默认设置')
         );
       }
     }
@@ -1712,6 +1766,8 @@
       root.style.display = 'none';   // 万一 remove 因宿主环境异常失败，至少别挡住下层页面
       try { document.querySelectorAll('.ppv-hud, .rd-pdfbar, .rd-tts').forEach(n => n.remove()); } catch (_) {}
       document.body.style.overflow = '';
+      try { document.removeEventListener('visibilitychange', onWakeVisibility); } catch (_) {}
+      try { window.removeEventListener('pageshow', onWakeVisibility); } catch (_) {}
       try { document.removeEventListener('keydown', onKey); } catch (_) {}
       try { document.removeEventListener('mousedown', onDocDown); } catch (_) {}
       try { window.removeEventListener('resize', onResize); } catch (_) {}
@@ -1942,27 +1998,100 @@
 
     // ---- 键盘/点击翻页与沉浸交互 ----
     // 沉浸阅读：点中间显示工具栏；再点中间收起；点两侧翻页
-    const INTERACTIVE_SEL = 'button,input,select,textarea,a,label,.ppv-hud,.rd-pdfbar,.reader-panel,.reader-header,.reader-footer,.reader-scale-bar';
+    const INTERACTIVE_SEL = 'button,input,select,textarea,a,label,[contenteditable],.ppv-hud,.rd-pdfbar,.reader-panel,.reader-header,.reader-footer,.reader-scale-bar,.rd-tts,.rd-sel,.reader-restore-chrome';
     root.addEventListener('click', e => {
       if (!root.classList.contains('immersive')) return;
       if (e.target.closest(INTERACTIVE_SEL)) return;
       if (window.getSelection && String(window.getSelection()).trim()) return;
+      // 1.9.15：内容文档（EPUB/MOBI 的 iframe）里点的左右两侧同样算数
+      const ds = docTapSide(e);
+      if (ds) {
+        if (root.classList.contains('chrome-visible') === false) { if (ds > 0) nextPage(); else prevPage(); }
+        if (lastDocTap) lastDocTap = null;
+        return;
+      }
       const r = body.getBoundingClientRect();
       const x = (e.clientX - r.left) / Math.max(1, r.width);
       const side = cfg.tapToTurn !== false && (x < 0.22 || x > 0.78);
       if (!side) root.classList.toggle('chrome-visible');
-      else if (root.classList.contains('chrome-visible') === false) { /* 翻页见下 */ }
+      else if (root.classList.contains('chrome-visible') === false) { if (x > 0.78) nextPage(); else prevPage(); }
     }, true);
     // 左侧/右侧点击翻页（非沉浸时也支持；不干扰选区与控件）
     body.addEventListener('click', e => {
       if (cfg.tapToTurn === false) return;
       if (window.getSelection && String(window.getSelection()).trim()) return;
-      if (e.target.closest('button,input,select,textarea,a,label,.ppv-hud,.rd-pdfbar,.reader-panel')) return;
+      if (e.target.closest && e.target.closest('button,input,select,textarea,a,label,[contenteditable],.ppv-hud,.rd-pdfbar,.reader-panel')) return;
+      // 1.9.15：EPUB 的 iframe 在 shadowRoot 里会重定向成 #epub-view 宿主，外层按 body 宽度算左右不准；
+      // 内容文档内落点（lastDocTap）优先，其次是直接点到 iframe 时的兜底，最后才是外层坐标
+      const ds = docTapSide(e);
+      if (ds) { if (lastDocTap) lastDocTap = null; if (ds > 0) nextPage(); else prevPage(); return; }
+      if (lastDocTap) lastDocTap = null;
       const r = body.getBoundingClientRect();
       const x = (e.clientX - r.left) / Math.max(1, r.width);
       if (x < 0.28) prevPage();
       else if (x > 0.72) nextPage();
     });
+    // 1.9.15：EPUB / MOBI 的正文在 iframe（或 shadow DOM）里，点击与触摸不会冒泡到外层 body，
+    // 所以「点击左右两侧翻页」「左右滑动翻页」以前对这两种格式无效。这里给内容文档本身绑同一套逻辑。
+    // 位置换算：iframe 覆盖 reader-body 整宽，用 iframe 在窗口里的矩形；
+    // epub.js 的连续滚动 manager 把各章 iframe 套在 shadowRoot 容器里，事件重定向后 target 是宿主 #epub-view，需要用重定向元素的矩形。
+    let lastDocTap = null;   // { frame, frac, at }：内容文档内最近一次点击的落点（相对正文档宽度的比例）
+    function contentDocClick(doc) {
+      if (!doc || doc.__rdTapDoc) return;
+      doc.__rdTapDoc = true;
+      doc.addEventListener('click', e => {
+        if (cfg.tapToTurn === false) return;
+        const t = e.target;
+        if (t && t.closest && t.closest('button,input,select,textarea,a,label,[contenteditable]')) return;
+        try { const sel = doc.getSelection ? doc.getSelection() : null; if (sel && String(sel).trim()) return; } catch (_) {}
+        try { if (window.getSelection && String(window.getSelection()).trim()) return; } catch (_) {}
+        // 用内容文档自身视口的宽度换算左右 28%：即使 iframe 很高、顶边在屏幕外（epub.js 连续滚动）也准确
+        const vw = Math.max(1, doc.documentElement ? doc.documentElement.clientWidth : 0);
+        const x = e.clientX / vw;
+        let frame = null;
+        try { frame = doc.defaultView && doc.defaultView.frameElement ? doc.defaultView.frameElement : null; } catch (_) {}
+        if (!frame) {
+          // epub.js 连续滚动模式下各章 iframe 在 shadowRoot 里，frameElement 取不到：按命中节点往上找 iframe 宿主
+          try { const el = t && t.closest ? t.closest('.epub-container, .epub-view, div') : null; frame = el && el.closest ? el.closest('iframe') : null; } catch (_) {}
+        }
+        const edge = x < 0.28 ? -1 : (x > 0.72 ? 1 : 0);
+        if (!edge) return;
+        lastDocTap = { frame, frac: x, at: Date.now(), done: false };
+        // 普通 iframe（MOBI）里的点击不会冒泡到外层 body，这里直接翻页；
+        // epub.js 连续滚动（shadowRoot 重定向）时外层 body 也会收到同一次点击，用 done 标志避免翻两次。
+        setTimeout(() => {
+          const t = lastDocTap;
+          if (!t || t.done || t.at !== lastDocTap.at) return;
+          t.done = true;
+          if (cfg.tapToTurn === false) return;
+          if (edge > 0) nextPage(); else prevPage();
+        }, 0);
+      });
+      attachSwipe(doc);   // 内容文档内的左右滑动翻页（去重标志保证与外层不会重复触发）
+    }
+    // 判断一次点击是否落在正文左/右两侧（正文档事件与内容文档兜底事件共用）；返回 -1 左侧 / 1 右侧 / 0 中间
+    function docTapSide(e) {
+      if (cfg.tapToTurn === false) return 0;
+      if (lastDocTap && (Date.now() - lastDocTap.at) < 80) {
+        const t = lastDocTap;
+        if (t.done) return 0;   // 内容文档已处理
+        t.done = true;
+        if (t.frac < 0.28) return -1;
+        if (t.frac > 0.72) return 1;
+        return 0;
+      }
+      // 正文档里直接命中 iframe（事件没有进入内容文档）时的兜底：能拿到 iframe 就按它自己的宽度算
+      const t = e && e.target;
+      if (t && t.tagName === 'IFRAME') {
+        const r = t.getBoundingClientRect();
+        if (r.width) {
+          const frac = (e.clientX - r.left) / r.width;
+          if (frac < 0.28) return -1;
+          if (frac > 0.72) return 1;
+        }
+      }
+      return 0;
+    }
 
     // ---- 1.9.0：TV 端打开就进沉浸全屏（按「↑」可以叫出顶栏） ----
     if (window.__FNB_TV__) {
@@ -1990,9 +2119,10 @@
     applyTheme();
     scaleVal.textContent = Math.round(cfg.fontSize / 20 * 100) + '%';
     scaleReset.addEventListener('click', () => { cfg.fontSize = DEFAULT_CFG.fontSize; cfg.lineHeight = DEFAULT_CFG.lineHeight; cfg.paraSpace = DEFAULT_CFG.paraSpace; saveCfg(cfg); applyTheme(); scaleVal.textContent = Math.round(cfg.fontSize / 20 * 100) + '%'; if (sheet.classList.contains('open')) renderSettings(); });
-    // 管理员关闭 TTS 时不显示朗读入口
-    const ttsOff = ttsOffByAdmin;
-    if (!ttsOff && CAP.tts) ttsInit();
+    // 管理员关闭 TTS 时不显示朗读入口（ttsOffByAdmin 已在渲染前定义，1.9.15 改用外层变量，避免重复声明）
+    if (!ttsOffByAdmin && CAP.tts) ttsInit();
+    // 1.9.15：打开书就按已保存的「保持屏幕常亮」申请 Wake Lock（以前只在切换开关那一刻申请）
+    if (CAP.wake && cfg.keepAwake) syncWakeLock();
     api('/ai/config').then(c => {
       aiEnabled = !!c.enabled;
       aiQuota.textContent = c.quota ? `今日 ${c.quota.left}/${c.quota.limit}` : '';
@@ -2032,8 +2162,8 @@
         allowScriptedContent: true
       });
       // 书内所有指向外部网站的链接一律拦截（只允许书内章节跳转）
-      try { rendition.hooks.content.register(contents => guardExternalLinks(contents.document)); } catch (_) {}
-      rendition.on('rendered', (section, vw) => { try { guardExternalLinks(vw && vw.document); } catch (_) {} });
+      try { rendition.hooks.content.register(contents => { guardExternalLinks(contents.document); contentDocClick(contents.document); }); } catch (_) {}
+      rendition.on('rendered', (section, vw) => { try { guardExternalLinks(vw && vw.document); contentDocClick(vw && vw.document); } catch (_) {} });
       // epub.js 的 continuous scrolled 管理器自己管理滚动，容器必须有确定高度且不能由外层再包一层滚动
       try { view.style.height = '100%'; } catch (_) {}
       // 防御：epub.js 内部（continuous manager 的 next/prev/append）偶尔会用 -1 之类非法目标调用 display()，
@@ -2314,9 +2444,12 @@
         pdfObserver.observe(holder);
       }
       // 进度观察
+      // 1.9.15：原 threshold: 0.55 是「标量」阈值——新版 Chrome 里标量阈值等价于只在该比例处跟踪，
+      // 首次回调后不再触发（实测 0.55 标量在连续滚动时只回调 1 次，页码永远停在 1）；
+      // 改用数组阈值 [0, 0.5, 1]，跨过 50% 附近都会回调，翻页/滚动时页码与进度恢复更新。
       const seen = new IntersectionObserver(entries => {
         for (const en of entries) {
-          if (en.isIntersecting) {
+          if (en.isIntersecting && en.intersectionRatio >= 0.5) {
             const p = Number(en.target.dataset.page);
             pdfPage = p;
             pdfCtrl.querySelector('.pg-no').textContent = `${p} / ${pdfDoc.numPages}`;
@@ -2327,7 +2460,7 @@
             saveProgress({ page: p, pages: pdfDoc.numPages, pct: Math.round(p / pdfDoc.numPages * 100) });
           }
         }
-      }, { root: body, threshold: 0.55 });
+      }, { root: body, threshold: [0, 0.5, 1] });
       [...pdfWrap.children].forEach(c => seen.observe(c));
       if (pdfPage > 1) scrollToPdfPage(pdfPage, false);
     }
@@ -2659,6 +2792,7 @@
             const text = (sel && sel.toString().trim()) || '';
             if (text) showSel(text.slice(0, 400), { pos: Math.round(body.scrollTop) });
           });
+          contentDocClick(doc);   // 1.9.15：MOBI 章节同样支持点击两侧 / 左右滑动翻页
         }
       } catch (_) {}
     }
@@ -3065,7 +3199,8 @@
         const dx = t.clientX - sx, dy = t.clientY - sy;
         if (Date.now() - st > 700) return;
         if (Math.abs(dx) < 55 || Math.abs(dx) < Math.abs(dy)) return;
-        if (window.getSelection && String(window.getSelection()).trim()) return;
+        try { if (window.getSelection && String(window.getSelection()).trim()) return; } catch (_) {}
+        try { if (el.ownerDocument && el.ownerDocument.defaultView && el.ownerDocument.defaultView.getSelection && String(el.ownerDocument.defaultView.getSelection()).trim()) return; } catch (_) {}
         if (dx < 0) nextPage(); else prevPage();
       }, { passive: true });
     }

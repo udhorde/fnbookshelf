@@ -34,7 +34,10 @@ case "$WIZ_PORT" in
         : 2>/dev/null > "$TMP"
       fi
       echo "APP_PORT=$WIZ_PORT" 2>/dev/null >> "$TMP"
+      # 1.9.16：config.env 里可能有管理员密码哈希（600），重写后不能回落成 644
+      chmod 600 "$TMP" "$CONF" 2>/dev/null || true
       if mv -f "$TMP" "$CONF" 2>/dev/null; then
+        chmod 600 "$CONF" 2>/dev/null || true
         # 桌面入口同步（1.9.9）：真正生效的是 target/ui/config（/vol1/@appcenter/<app>/ui/config），
         # 不是安装包根目录那份。入口里必须是具体数字端口，否则系统判定入口无效、桌面不出现图标。
         UI_DIR="$APP_ROOT/target/ui"

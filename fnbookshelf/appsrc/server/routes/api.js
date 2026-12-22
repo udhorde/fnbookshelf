@@ -55,12 +55,21 @@ module.exports = function buildApi(ctx) {
   }
 
   r.get('/setup', (req, res) => {
-    if (!setupRequired()) return res.json({ setupRequired: false });
     const s = store.data.settings;
+    const smtpConfigured = !!(s.smtp && s.smtp.host && s.smtp.user);
+    const hasPasswordUser = store.users.some(u => u.passHash);
+    if (!setupRequired()) {
+      // 1.9.16：安装时已设好管理员账号密码，登录页默认走「账号密码」；
+      // 这里只额外告诉前端「邮箱验证码方式当前是否可用」，不暴露任何账号名。
+      return res.json({ setupRequired: false, smtpConfigured, hasPasswordUser });
+    }
+    const admin = store.users.find(u => u.role === 'admin') || {};
     res.json({
       setupRequired: true,
-      smtpConfigured: !!(s.smtp && s.smtp.host && s.smtp.user),
-      adminEmail: (store.users.find(u => u.role === 'admin') || {}).email || '',
+      smtpConfigured,
+      hasPasswordUser,
+      adminEmail: admin.email || '',
+      adminUsername: admin.username || '',
       hasUsers: store.users.length > 0,
       bootstrapHint: bootstrapFile
     });

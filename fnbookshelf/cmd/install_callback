@@ -11,7 +11,68 @@ ETC_DIR="${TRIM_PKGETC:-$APP_ROOT/etc}"
 LOGF="${TRIM_TEMP_LOGFILE:-/dev/null}"
 
 PORT="${wizard_port:-8096}"
-ADMIN_EMAIL="${wizard_admin_email:-}"
+
+# ---- 1.9.16：安装向导直接设置管理员「用户名 + 密码」，发件邮箱（SMTP）改到后台配置 ----
+# 向导值一律视为不可信输入（fnOS 官方约定：UI 校验不是安全边界，生命周期脚本必须再验一次）。
+ADMIN_USERNAME="$(printf '%s' "${wizard_admin_username:-}" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+ADMIN_PASSWORD="$(printf '%s' "${wizard_admin_password:-}" | tr -d '\r')"
+# 兼容 1.9.15 及更早的向导字段（仅升级重装时可能出现）
+ADMIN_EMAIL="$(printf '%s' "${wizard_admin_email:-}" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+
+ADMIN_OK=0
+if [ -n "$ADMIN_USERNAME" ] && [ -n "$ADMIN_PASSWORD" ]; then
+  ADMIN_OK=1
+  case "$ADMIN_USERNAME" in
+    *[!A-Za-z0-9._-]*) ADMIN_OK=0 ;;
+  esac
+  if [ "$ADMIN_OK" = 1 ] && { [ "${#ADMIN_USERNAME}" -lt 3 ] || [ "${#ADMIN_USERNAME}" -gt 32 ]; }; then
+    ADMIN_OK=0
+  fi
+  if [ "$ADMIN_OK" = 1 ] && [ "${#ADMIN_PASSWORD}" -lt 6 ]; then
+    ADMIN_OK=0
+  fi
+  if [ "$ADMIN_OK" = 0 ]; then
+    echo "管理员账号未通过安装脚本校验（用户名需 3–32 位字母/数字/下划线/点/横线，密码至少 6 位），已跳过创建。可用离线解锁码完成首次登录，再到「管理后台 → 用户管理」设置账号密码。" > "$LOGF"
+  fi
+fi
+
+ADMIN_FIELDS=""
+if [ "$ADMIN_OK" = 1 ]; then
+  # 优先用随包的 Node 直接算 scrypt 哈希——配置文件里不留明文密码。
+  # 密码通过 stdin 传给 node（不走环境变量 / 命令行参数），避免出现在 /proc/<pid>/environ 与 ps 里。
+  _NODE="$APP_ROOT/target/node/bin/node"
+  [ -x "$_NODE" ] || chmod +x "$_NODE" 2>/dev/null
+  _HASH=""
+  if [ -x "$_NODE" ]; then
+    _HASH="$(printf '%s' "$ADMIN_PASSWORD" | "$_NODE" -e \
+      'const c=require("crypto"),fs=require("fs");let p="";try{p=fs.readFileSync(0,"utf8");}catch(_){};const s=c.randomBytes(16);process.stdout.write("scrypt$"+s.toString("hex")+"$"+c.scryptSync(p,s,64).toString("hex"))' \
+      2>/dev/null | tr -d '\r\n')"
+  fi
+  case "$_HASH" in
+    scrypt\$*\$*) : ;;
+    *) _HASH="" ;;
+  esac
+  if [ -n "$_HASH" ]; then
+    # 值两侧加单引号：cmd/main 用 `. config.env` 载入，未加引号时 `scrypt$xx$yy` 里的
+    # `$xx` 会被 shell 当成变量展开吃掉。哈希只含 hex 与 `$`，单引号内不会出问题。
+    ADMIN_FIELDS="ADMIN_USERNAME='$ADMIN_USERNAME'
+ADMIN_PASSWORD_HASH='$_HASH'
+"
+  else
+    # 兜底：Node 不可用时以 base64 保存（. config.env 时会被 shell 展开，$ ` " \ 会破坏明文）
+    _B64=""
+    if command -v base64 >/dev/null 2>&1; then
+      _B64="$(printf '%s' "$ADMIN_PASSWORD" | base64 | tr -d '\r\n')"
+    fi
+    if [ -n "$_B64" ]; then
+      ADMIN_FIELDS="ADMIN_USERNAME='$ADMIN_USERNAME'
+ADMIN_PASSWORD_B64='$_B64'
+"
+    else
+      echo "无法安全保存管理员密码（Node 与 base64 均不可用），已跳过创建管理员。可用离线解锁码完成首次登录。" > "$LOGF"
+    fi
+  fi
+fi
 
 # 目录由 fnOS 创建；这里只补齐子目录，任何失败都不阻断安装
 mkdir -p "$VAR_DIR/data" 2>/dev/null || true
@@ -19,13 +80,33 @@ if [ ! -d "$VAR_DIR" ] || [ ! -w "$VAR_DIR" ]; then
   echo "数据目录不可写（$VAR_DIR）：请在 fnOS「设置 → 应用 → 授权管理」为本应用授权，或换一个安装存储空间后重试。" > "$LOGF"
 fi
 
-# 写入持久配置（幂等：仅首次或字段为空时写入）
-if [ ! -f "$ETC_DIR/config.env" ]; then
-  if ! cat > "$ETC_DIR/config.env" 2>/dev/null <<CONF
-APP_PORT=$PORT
-ADMIN_EMAIL=$ADMIN_EMAIL
-CONF
-  then
+# 写入持久配置（幂等：已存在则不覆盖，升级不会冲掉原有端口/账号）
+CONF_FILE="$ETC_DIR/config.env"
+if [ ! -f "$CONF_FILE" ]; then
+  _TMPC="${CONF_FILE}.tmp.$$"
+  # umask 必须在重定向「之前」改：`{ ...; umask 077; } > f` 里的 umask 只作用于子 shell，
+  # 而 f 是由父 shell 打开的，改在里面等于没改（临时文件仍是 644）。
+  _OLDUMASK="$(umask)"
+  umask 077
+  {
+    printf 'APP_PORT=%s\n' "$PORT"
+    if [ -n "$ADMIN_FIELDS" ]; then
+      printf '%s' "$ADMIN_FIELDS"
+    elif [ -n "$ADMIN_EMAIL" ]; then
+      printf 'ADMIN_EMAIL=%s\n' "$ADMIN_EMAIL"
+    fi
+  } > "$_TMPC" 2>/dev/null
+  umask "$_OLDUMASK" 2>/dev/null || umask 022
+  if [ -s "$_TMPC" ] && mv -f "$_TMPC" "$CONF_FILE" 2>/dev/null; then
+    # 里面可能有管理员密码（base64）或哈希，收紧权限
+    chmod 600 "$CONF_FILE" 2>/dev/null || true
+    if [ -n "$ADMIN_FIELDS" ]; then
+      echo "配置已写入（端口 $PORT；管理员用户名 ${ADMIN_USERNAME}，密码已按安装向导设置）" >> "$LOGF" 2>/dev/null
+    else
+      echo "配置已写入（端口 $PORT；未设置管理员账号）" >> "$LOGF" 2>/dev/null
+    fi
+  else
+    rm -f "$_TMPC" 2>/dev/null
     echo "配置目录不可写（$ETC_DIR）：请检查应用安装存储空间权限后重试。" > "$LOGF"
   fi
 fi

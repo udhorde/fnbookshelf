@@ -279,10 +279,16 @@ window.__fnbParent = function () { try { return goParent() ? '1' : '0'; } catch 
 async function render() {
   const route = parseHash();
   const app = $('#app');
+  // 1.9.16：并发渲染防护。登录页在「首次进入 + hash 跳到 #/login」时会先后触发两次 render，
+  // 两次都 await 网络请求后各自 append，页面上就出现两份登录卡片（输入框重复、按钮重复）。
+  // 用一个自增序号记下最后一次 render，早于它的结果直接丢弃。
+  const seq = (render._seq = (render._seq || 0) + 1);
   try {
     if (!state.user) {
       if (route.name !== 'login') location.hash = '#/login';
-      app.innerHTML = ''; app.append(await authView());
+      const view = await authView();
+      if (seq !== render._seq) return;
+      app.innerHTML = ''; app.append(view);
       return;
     }
     if (route.name === 'login') { location.hash = '#/shelf'; return; }
@@ -330,7 +336,8 @@ async function authView() {
 
   // ===== 邮箱验证码表单 =====
   const email = el('input', { type: 'email', placeholder: 'you@example.com', autocomplete: 'email' });
-  const code = el('input', { type: 'text', placeholder: '6 位验证码或离线解锁码', maxlength: '12', inputmode: 'text' });
+  const code = el('input', { type: 'text', maxlength: '12', inputmode: 'text' });
+  code.placeholder = (setup && setup.setupRequired) ? '6 位验证码或离线解锁码' : '6 位验证码';
   const sendBtn = el('button', { class: 'btn ghost', type: 'button' }, '获取验证码');
   const loginBtn = el('button', { class: 'btn full' }, '验证并进入');
 
@@ -338,6 +345,13 @@ async function authView() {
 
   let cd = 0;
   const tick = () => { if (cd > 0) { sendBtn.textContent = `${cd}s 后重发`; cd--; setTimeout(tick, 1000); } else sendBtn.textContent = '获取验证码'; };
+
+  // 发件邮箱未配置时根本发不出验证码：直接把按钮置灰，避免用户反复点出报错
+  const smtpReady = !!(setup && setup.smtpConfigured);
+  if (!smtpReady) {
+    sendBtn.disabled = true;
+    sendBtn.title = '发件邮箱（SMTP）尚未配置，无法发送验证码';
+  }
 
   sendBtn.addEventListener('click', async () => {
     msg.innerHTML = '';
@@ -387,21 +401,39 @@ async function authView() {
     el('div', { class: 'field' }, el('label', {}, '密码'), uPass),
     el('div', { style: 'margin:6px 0 14px' }, pwdBtn));
 
-  // ===== 方式切换（初始化未完成时不显示，只有验证码一种）=====
+  // ===== 方式切换（1.9.16：安装时就设好了账号密码，默认走「账号密码」）=====
   const setupRequired = !!(setup && setup.setupRequired);
-  const tabCode = el('button', { class: 'auth-tab active' }, '邮箱验证码');
+  const hasPwd = !!(setup && setup.hasPasswordUser);      // 库里是否存在账号密码用户
+  // 首启（还没有管理员）或库里根本没有密码账号时，只能走验证码/解锁码
+  const startMode = (setupRequired || !hasPwd) ? 'code' : 'password';
+  // 两种方式都可用时才显示页签；只有一种时直接铺开，减少一次点击
+  const showTabs = !setupRequired && hasPwd && smtpReady;
+
+  const tabCode = el('button', { class: 'auth-tab' }, '邮箱验证码');
   const tabPwd = el('button', { class: 'auth-tab' }, '账号密码');
   const tabRow = el('div', { class: 'auth-tabs' }, tabCode, tabPwd);
-  const subTitle = el('p', { class: 'sub' }, '邮箱验证码登录 · 无需密码');
+  const subTitle = el('p', { class: 'sub' }, '');
+  const tip = el('p', { class: 'sub', style: 'margin:0' }, '');
   const setMode = m => {
     const pwd = m === 'password';
     tabCode.classList.toggle('active', !pwd);
     tabPwd.classList.toggle('active', pwd);
     codeForm.style.display = pwd ? 'none' : '';
     pwdForm.style.display = pwd ? '' : 'none';
-    subTitle.textContent = pwd ? '使用管理员分配的账号密码登录' : '邮箱验证码登录 · 无需密码';
+    subTitle.textContent = pwd
+      ? '使用安装时设置的管理员账号密码登录'
+      : '邮箱验证码登录 · 无需密码';
+    // 验证码方式不可用时（非首启但没配 SMTP），给出一条固定说明，
+    // 否则用户看不到「邮箱验证码」入口，也不知道要先去后台配邮箱。
+    // 首启的说明放在 setupBox 里，这里不重复。
+    if (setupRequired) tip.textContent = '';
+    else if (!smtpReady) tip.textContent = '邮箱验证码登录需管理员在「管理后台 → 邮箱」配置发件邮箱（SMTP）后启用；当前请使用账号密码登录';
+    else tip.textContent = pwd
+      ? '密码由安装向导设置，登录后可在设置里修改'
+      : '验证码由管理员配置的发件邮箱发送，10 分钟内有效';
     msg.innerHTML = '';
-    (pwd ? uName : email).focus && setTimeout(() => (pwd ? uName : email).focus(), 30);
+    const target = pwd ? uName : email;
+    target.focus && setTimeout(() => target.focus(), 30);
   };
   tabCode.addEventListener('click', () => setMode('code'));
   tabPwd.addEventListener('click', () => setMode('password'));
@@ -415,59 +447,28 @@ async function authView() {
     subTitle,
     msg
   );
-  if (!setupRequired) card.append(tabRow);
+  if (showTabs) card.append(tabRow);
   card.append(codeForm, pwdForm);
+  setMode(startMode);
 
-  if (setup && setup.setupRequired) {
+  if (setupRequired) {
+    // 首启兜底：还没建管理员时用离线解锁码进入，进去后到后台设置账号密码与发件邮箱
     const setupBox = el('div', { class: 'setup-box' });
-    setupBox.append(el('h3', { style: 'font-size:15px;margin-bottom:8px' }, '🔧 首次启动配置'));
-    if (!setup.smtpConfigured) {
-      setupBox.append(el('p', { style: 'font-size:13px;color:var(--muted);margin-bottom:10px' },
-        '尚未配置发件邮箱，无法发送验证码。请在下方配置 SMTP，或直接使用离线解锁码登录。'));
-      const f = {};
-      const mk = (key, ph, type) => { f[key] = el('input', { type: type || 'text', placeholder: ph }); return el('div', { class: 'field' }, f[key]); };
-      setupBox.append(
-        mk('host', 'SMTP 服务器，如 smtp.qq.com'),
-        el('div', { style: 'display:flex;gap:8px' },
-          el('div', { class: 'field', style: 'flex:1' }, (() => { f.port = el('input', { type: 'number', placeholder: '端口 465' }); return f.port; })()),
-          el('div', { class: 'field', style: 'flex:1' }, (() => { f.secure = el('select', {}, el('option', { value: 'true' }, 'SSL'), el('option', { value: 'false' }, 'STARTTLS')); return f.secure; })())
-        ),
-        mk('user', '发件邮箱账号'),
-        mk('pass', '密码 / 授权码', 'password'),
-        el('div', { style: 'display:flex;gap:8px;margin-bottom:10px' },
-          el('button', { class: 'btn sm', onclick: async e => {
-            e.target.disabled = true;
-            try {
-              await api('/setup/smtp', { method: 'POST', body: JSON.stringify({ host: f.host.value, port: f.port.value || 465, secure: f.secure.value === 'true', user: f.user.value, pass: f.pass.value }) });
-              setup.smtpConfigured = true;
-              show(msg, 'SMTP 已保存！现在可以获取验证码了', 'ok');
-            } catch (err) { show(msg, err.message, 'err'); }
-            e.target.disabled = false;
-          } }, '保存 SMTP'),
-          el('button', { class: 'btn sm ghost', onclick: async e => {
-            e.target.disabled = true; e.target.textContent = '发送中…';
-            try {
-              await api('/setup/smtp', { method: 'POST', body: JSON.stringify({ host: f.host.value, port: f.port.value || 465, secure: f.secure.value === 'true', user: f.user.value, pass: f.pass.value }) });
-              await api('/setup/smtp-test', { method: 'POST', body: JSON.stringify({ to: f.user.value }) });
-              show(msg, '测试邮件已发送，请查收', 'ok');
-            } catch (err) { show(msg, '发送失败：' + err.message, 'err'); }
-            e.target.disabled = false; e.target.textContent = '保存并测试';
-          } }, '保存并测试'))
-      );
-    } else {
-      setupBox.append(el('p', { style: 'font-size:13px;color:#15803d;margin-bottom:10px' }, '✅ 发件邮箱已配置，可直接获取验证码登录。'));
-    }
+    setupBox.append(el('h3', { style: 'font-size:15px;margin-bottom:8px' }, '🔧 首次启动'));
+    setupBox.append(el('p', { style: 'font-size:13px;color:var(--muted);margin-bottom:10px' },
+      smtpReady
+        ? '尚未创建管理员。请用管理员邮箱获取验证码登录，登录后到「管理后台 → 用户管理」设置账号密码。'
+        : '尚未创建管理员，且发件邮箱未配置。请使用下方的离线解锁码登录，登录后到「管理后台」设置账号密码与发件邮箱（SMTP）。'));
     if (setup.bootstrapHint) {
       setupBox.append(el('div', { class: 'boot-hint' },
-        el('p', { style: 'font-size:13px;color:#92400e;margin-bottom:4px;font-weight:600' }, '📄 无法收发邮件？使用离线解锁码'),
+        el('p', { style: 'font-size:13px;color:#92400e;margin-bottom:4px;font-weight:600' }, '📄 离线解锁码'),
         el('p', { style: 'font-size:12px;color:#92400e;line-height:1.6' },
-          '在飞牛文件管理中打开以下文件，将其中的解锁码填入上方"验证码"框（邮箱填管理员邮箱）即可登录：'),
+          '在飞牛文件管理中打开以下文件，把其中的解锁码填到上方「验证码」框即可登录：'),
         el('code', { style: 'display:block;background:#fef3c7;padding:6px 8px;border-radius:6px;font-size:11px;word-break:break-all;margin-top:4px' }, setup.bootstrapHint)));
     }
     card.append(setupBox);
-  } else {
-    card.append(el('p', { class: 'sub', style: 'margin:0' }, '验证码由管理员配置的邮箱发送，10 分钟内有效'));
   }
+  card.append(tip);
 
   wrap.append(card);
   return wrap;

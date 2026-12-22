@@ -35,7 +35,12 @@ get_env() {
   else
     PORT_SRC="默认值 8096（$ETC_DIR/config.env 不存在，或里面没写 APP_PORT）"
   fi
-  ADMIN_EMAIL="${ADMIN_EMAIL:-}"
+  # 1.9.16：安装向导设置的初始管理员（用户名 + 密码哈希），仅用于首次建号
+  ADMIN_USERNAME="$(printf '%s' "${ADMIN_USERNAME:-}" | tr -d '\r')"
+  ADMIN_EMAIL="$(printf '%s' "${ADMIN_EMAIL:-}" | tr -d '\r')"
+  # 哈希里只有 hex 与 `$`；这里仅清理 CR/换行，不要动 `$`
+  ADMIN_PASSWORD_HASH="$(printf '%s' "${ADMIN_PASSWORD_HASH:-}" | tr -d '\r\n')"
+  ADMIN_PASSWORD_B64="$(printf '%s' "${ADMIN_PASSWORD_B64:-}" | tr -d '\r\n')"
 }
 
 write_err() {
@@ -300,6 +305,8 @@ start)
   echo "[cmd/main] $(date '+%F %T') 启动：端口 $PORT，数据目录 $DATA_DIR" >> "$LOG_FILE" 2>/dev/null
   sync_ui_port
   PORT="$PORT" ADMIN_EMAIL="$ADMIN_EMAIL" DATA_DIR="$DATA_DIR" APP_ROOT="$APP_ROOT" \
+    ADMIN_USERNAME="$ADMIN_USERNAME" ADMIN_PASSWORD_HASH="$ADMIN_PASSWORD_HASH" \
+    ADMIN_PASSWORD_B64="$ADMIN_PASSWORD_B64" \
     nohup "$NODE_BIN" "$APP_JS" >> "$LOG_FILE" 2>&1 &
   echo $! > "$PID_FILE"
   # 等待端口真正可用：大书库首次加载要解析几十 MB 的 data.json（NAS 机械盘上更慢）

@@ -38,6 +38,12 @@ function resolveDataDir() {
 const DATA_DIR = resolveDataDir();
 const WWW_DIR = path.join(__dirname, '..', 'www');
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+// 1.9.16：安装向导直接设置管理员「用户名 + 密码」，不再要求邮箱。
+// install_callback 已优先把密码算成 scrypt 哈希（ADMIN_PASSWORD_HASH）；
+// Node 不可用时退化为 base64（ADMIN_PASSWORD_B64），启动时在这里还原并重新哈希。
+const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || '').trim();
+const ADMIN_PASSWORD_HASH = (process.env.ADMIN_PASSWORD_HASH || '').trim();
+const ADMIN_PASSWORD_B64 = (process.env.ADMIN_PASSWORD_B64 || '').trim();
 
 const store = new Store(DATA_DIR);
 const auth = new Auth(store, DATA_DIR);
@@ -45,7 +51,7 @@ const scanner = new Scanner(store);
 
 // ---- 日志 / 崩溃取证 ----
 const log = logger.init(DATA_DIR);
-log.version = '1.9.15';
+log.version = '1.9.16';
 log.setContext('启动');
 log.detectAbnormalExit();   // 上次是被 OOM / SIGKILL / 断电杀掉的？写进崩溃记录
 log.install(store);         // uncaughtException / unhandledRejection / 事件循环阻塞监控
@@ -74,14 +80,62 @@ const converter = new ConvertManager({ store, log });
 // 运行时能力（延后赋值，供 API 路由调用）
 const runtime = { schedule: null, scraper, converter };
 
-// 首个管理员（来自安装向导）
-if (ADMIN_EMAIL && !store.users.some(u => u.role === 'admin')) {
-  const u = store.upsertUser(ADMIN_EMAIL, 'admin');
-  u.status = 'active';
-  console.log(`[init] 已创建管理员: ${ADMIN_EMAIL}`);
-}
+// 首个管理员（1.9.16：来自安装向导的管理员用户名 + 密码）
+(function initAdminFromWizard() {
+  if (store.users.some(u => u.role === 'admin')) return;
+
+  // ① 账号密码方式（1.9.16 起的默认路径）
+  if (ADMIN_USERNAME && (ADMIN_PASSWORD_HASH || ADMIN_PASSWORD_B64)) {
+    if (!auth.isUsernameValid(ADMIN_USERNAME)) {
+      console.warn(`[init] 安装向导里的管理员用户名不合法，已跳过建号：${ADMIN_USERNAME}`);
+      return;
+    }
+    const exist = store.findUserByUsername(ADMIN_USERNAME);
+    let passHash = '';
+    if (ADMIN_PASSWORD_HASH) {
+      passHash = ADMIN_PASSWORD_HASH;
+    } else {
+      let plain = '';
+      try { plain = Buffer.from(ADMIN_PASSWORD_B64, 'base64').toString('utf8'); } catch (_) {}
+      if (!plain || plain.length < 6) {
+        console.warn('[init] 安装向导里的管理员密码无法还原，已跳过建号');
+        return;
+      }
+      passHash = auth.hashPassword(plain);
+    }
+    const u = exist || {
+      id: require('crypto').randomUUID(),
+      email: '', username: ADMIN_USERNAME.toLowerCase(),
+      role: 'admin', status: 'active', createdAt: Date.now(), tokenVer: 0
+    };
+    if (!exist) store.data.users.push(u);
+    u.username = ADMIN_USERNAME.toLowerCase();
+    u.role = 'admin';
+    if (u.status !== 'active') { u.status = 'active'; u.tokenVer = Number(u.tokenVer || 0) + 1; }
+    if (!u.passHash) u.passHash = passHash;
+    delete u.mustChangePassword;      // 密码是用户自己在安装时设的，不必再提示修改
+    store.data.settings.setupComplete = true;
+    try { fs.unlinkSync(path.join(store.dataDir, 'bootstrap.txt')); } catch (_) {}
+    store.save();
+    // 立即落盘：否则「setupComplete=true」还停在防抖定时器里，进程被重启就会重新生成解锁码
+    try { store.flushNow().catch(() => {}); } catch (_) {}
+    console.log(`[init] 已按安装向导创建管理员（账号密码）: ${u.username}`);
+    return;
+  }
+
+  // ② 兼容 1.9.15 及更早：安装向导只收集管理员邮箱
+  if (ADMIN_EMAIL) {
+    const u = store.upsertUser(ADMIN_EMAIL, 'admin');
+    u.status = 'active';
+    console.log(`[init] 已创建管理员（邮箱）: ${ADMIN_EMAIL}`);
+    return;
+  }
+
+  console.warn('[init] 尚未创建管理员：安装时未填写管理员账号。可在登录页用离线解锁码完成首次登录，或由已登录的管理员在后台创建。');
+})();
+
 if (!store.users.some(u => u.role === 'admin')) {
-  console.warn('[init] 警告：尚无管理员，首个通过邮箱验证的用户将自动成为管理员');
+  console.warn('[init] 警告：尚无管理员，首个通过验证的用户将自动成为管理员');
 }
 
 // 首次启动引导：若 SMTP 未配置，生成离线解锁码（管理员在 NAS 文件管理中读取，一次性）
